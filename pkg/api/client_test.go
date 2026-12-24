@@ -297,6 +297,24 @@ func TestAbsoluteURLPathRefused(t *testing.T) {
 	}
 }
 
+func TestPathTraversalRefused(t *testing.T) {
+	c := newClient(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("request reached the server as %q", r.RequestURI)
+	}), Options{})
+
+	for _, path := range []string{
+		"/akismet/../-/whoami",
+		"/akismet/..",
+		"/akismet/%2e%2e/-/whoami",
+		"/akismet/..%2F-%2Fwhoami",
+		"/akismet/%zz",
+	} {
+		if err := c.Do(t.Context(), http.MethodGet, path, nil, nil); err == nil {
+			t.Errorf("path %q accepted", path)
+		}
+	}
+}
+
 func TestNormalizeBaseURL(t *testing.T) {
 	cases := []struct {
 		in   string
