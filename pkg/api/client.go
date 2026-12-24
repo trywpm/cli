@@ -219,6 +219,11 @@ func (c *Client) send(ctx context.Context, method, path string, body io.Reader, 
 		return nil, fmt.Errorf("path %q must be relative, not an absolute URL", path)
 	}
 
+	// JoinPath resolves "..", so a hostile package name or version could reach another endpoint.
+	if p, err := url.PathUnescape(path); err != nil || strings.Contains(p, "..") {
+		return nil, fmt.Errorf("refusing unsafe path %q", path)
+	}
+
 	attempts := 1
 	if method == http.MethodGet && body == nil {
 		attempts = retryAttempts
@@ -232,7 +237,7 @@ func (c *Client) send(ctx context.Context, method, path string, body io.Reader, 
 			}
 		}
 
-		req, err := http.NewRequestWithContext(ctx, method, c.base.JoinPath(path).String(), body)
+		req, err := http.NewRequestWithContext(ctx, method, c.base.JoinPath(path).String(), body) //nolint:gosec // traversal is refused above
 		if err != nil {
 			return nil, err
 		}

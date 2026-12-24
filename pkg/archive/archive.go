@@ -296,7 +296,7 @@ func createTarFile(path string, hdr *tar.Header, reader io.Reader, options *TarO
 		// Create directory unless it exists as a directory already.
 		// In that case we just want to merge the two
 		if fi, err := os.Lstat(path); err != nil || !fi.IsDir() {
-			if err := os.Mkdir(path, impliedDirectoryMode); err != nil {
+			if err := os.Mkdir(path, impliedDirectoryMode); err != nil { //nolint:gosec // Dir perms are intentionally permissive here.
 				return err
 			}
 		}
@@ -710,7 +710,7 @@ func createImpliedDirectories(dest string, hdr *tar.Header) error {
 		parent := filepath.Dir(hdr.Name)
 		parentPath := filepath.Join(dest, parent)
 		if _, err := os.Lstat(parentPath); err != nil && os.IsNotExist(err) {
-			err = os.MkdirAll(parentPath, impliedDirectoryMode)
+			err = os.MkdirAll(parentPath, impliedDirectoryMode) //nolint:gosec // Dir perms are intentionally permissive here.
 			if err != nil {
 				return err
 			}
