@@ -43,6 +43,9 @@ func TestIsValidDistTag(t *testing.T) {
 		{"resembles range two digits", "12", true},
 		{"resembles range bare number", "100", true},
 		{"resembles range hyphen version", "1-0-0", true},
+		{"resembles range v prefix", "v10", true},
+		{"too short wildcard", "1x", true},
+		{"exact version", "1.2.3", true},
 	}
 
 	for _, tc := range tests {
@@ -67,6 +70,30 @@ func TestIsValidVersionWhitespace(t *testing.T) {
 	}
 }
 
+func TestIsValidVersion(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{"v prefix", "v1.2.3", true},
+		{"uppercase V prefix", "V1.2.3", true},
+		{"v in pre-release", "1.2.3-v2", false},
+		{"pre-release ending in tarball extension", "1.2.3-a.tar.zst", true},
+		{"build ending in tarball extension", "1.2.3+a.tar.zst", true},
+		{"tar.zst without a leading dot", "1.2.3-tar.zst", false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := IsValidVersion(tc.input)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("IsValidVersion(%q) error = %v, wantErr %v", tc.input, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestIsValidConstraint(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -74,7 +101,9 @@ func TestIsValidConstraint(t *testing.T) {
 		wantErr bool
 	}{
 		{"empty", "", true},
-		{"v prefix", "v1.0.0", true},
+		{"v prefix", "v1.0.0", false},
+		{"v prefix in range", ">=v6.0 <v7.0", false},
+		{"uppercase V prefix", ">=V6.0", true},
 		{"range", ">=1.0.0 <2.0.0", false},
 		{"leading whitespace", " >=1.0.0", true},
 		{"too long", strings.Repeat("1.0.0 ||", 12), true},

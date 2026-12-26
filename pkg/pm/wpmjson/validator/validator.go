@@ -78,6 +78,10 @@ func IsValidVersion(v string) error {
 	if strings.HasPrefix(v, "v") {
 		return errors.New("cannot start with 'v'")
 	}
+	// The registry serves any path with this ending as a tarball.
+	if strings.HasSuffix(v, ".tar.zst") {
+		return errors.New("cannot end with '.tar.zst'")
+	}
 	if _, err := semver.StrictNewVersion(v); err != nil {
 		return errors.New("must be a valid semantic version (X.Y.Z)")
 	}
@@ -129,9 +133,6 @@ func IsValidConstraint(v string) error {
 	}
 	if v != strings.TrimSpace(v) {
 		return errors.New("constraint cannot contain leading or trailing whitespace")
-	}
-	if strings.HasPrefix(v, "v") {
-		return errors.New("constraint cannot start with 'v'")
 	}
 	if _, err := semver.NewConstraint(v); err != nil {
 		return errors.New("invalid version constraint")
