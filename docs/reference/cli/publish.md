@@ -86,6 +86,10 @@ $ wpm publish --tag beta
 
 Consumers can install from a tag with `wpm install my-pkg@beta`.
 
+A tag must be 3 to 64 lowercase alphanumeric characters or hyphens, and it
+cannot look like a version or range, so `v10` and `1.2.3` are rejected before
+anything is packed.
+
 `--access` (`-a`, default `private`) controls who can see the package on the
 registry. Pass `--access public` to make the release discoverable by everyone,
 or leave it at `private` for organization-only releases. Any value other than
@@ -130,6 +134,12 @@ confirm that `.wpmignore` is excluding the right things.
   `wpm.json`. Remove it, or work from a different config.
 - `access must be either public or private`: `--access` got an invalid value.
   Use `public` or `private`.
+- `invalid dist tag`: `--tag` breaks the rules in
+  [Tag and access](#tag-and-access).
+- `without a 'v' prefix`: write `version`, `dependencies`, and `devDependencies`
+  versions without the prefix. Use `1.2.3`, not `v1.2.3`.
+- `cannot end with '.tar.zst'`: the registry reserves that ending for tarball
+  downloads. Pick another pre-release or build suffix.
 - `tarball size is zero, cannot publish empty package`: `.wpmignore` excluded
   everything. Loosen the patterns or check that the directory is what you think
   it is.

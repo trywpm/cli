@@ -185,6 +185,9 @@ execution is not yet wired up.
 - `invalid package name`: the specifier is wrong. Confirm spelling and remember
   that names are lowercase with hyphens; underscores and uppercase letters are
   rejected.
+- `wpm.json validation failed`: a name or version in `dependencies` or
+  `devDependencies` is invalid. Versions must be strict SemVer (`X.Y.Z`, no `v`
+  prefix). Ranges and dist tags are not allowed there.
 - `invalid version or tag`: the value after `@` is neither valid semver nor a
   valid dist tag. Use `1.2.3` style or a known tag like `latest`.
 - **Install feels slow**: the registry may be far or under load, the HTTP cache
