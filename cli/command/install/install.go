@@ -52,6 +52,10 @@ func NewInstallCommand(wpmCli command.Cli) *cobra.Command {
 					return cmd.Help()
 				}
 
+				if _, ok := errors.AsType[validator.ErrorList](err); ok {
+					return err
+				}
+
 				suffix := "error:"
 				if wpmCli.Out().IsColorEnabled() {
 					suffix = aec.RedF.Apply("error:")
@@ -88,6 +92,7 @@ func runInstall(ctx context.Context, wpmCli command.Cli, opts installOptions, pa
 		Plain: "wpm install v" + version.Version,
 		Fancy: aec.Bold.Apply("wpm install") + " " + aec.LightBlackF.Apply("v"+version.Version),
 	})
+	wpmCli.Out().WriteString("\n")
 
 	contentDir := wpmjson.New().ContentDir()
 	if probe, _ := wpmjson.Read(cwd); probe != nil {
@@ -131,7 +136,7 @@ func runInstall(ctx context.Context, wpmCli command.Cli, opts installOptions, pa
 	}
 
 	if !hasInstallableDeps(cfg) {
-		wpmCli.Out().WriteString("\nNo packages to install.\n")
+		wpmCli.Out().WriteString("No packages to install.\n")
 		return nil
 	}
 
