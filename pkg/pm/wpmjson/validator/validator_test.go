@@ -119,6 +119,38 @@ func TestIsValidConstraint(t *testing.T) {
 	}
 }
 
+func TestErrorListCount(t *testing.T) {
+	var errs ErrorList
+	errs.AddMsg("name", "is bad")
+	if got := errs.Error(); !strings.Contains(got, "(1 error):") {
+		t.Errorf("one error: got %q", got)
+	}
+
+	errs.AddMsg("version", "is bad")
+	if got := errs.Error(); !strings.Contains(got, "(2 errors):") {
+		t.Errorf("two errors: got %q", got)
+	}
+}
+
+func TestValidateDependencyMessages(t *testing.T) {
+	tests := []struct{ name, version, want string }{
+		{"akismet", "v", `dependencies[akismet]: version "v" must be a semantic version (X.Y.Z) without a 'v' prefix`},
+		{"akismet", "v1.2.3", `dependencies[akismet]: version "v1.2.3" must be a semantic version (X.Y.Z) without a 'v' prefix`},
+		{"akismet", "1.0", `dependencies[akismet]: version "1.0" must be a valid semantic version (X.Y.Z)`},
+		{"akismet", "", `dependencies[akismet]: version "" cannot be empty`},
+		{"ab", "1.0.0", `dependencies[ab]: package name must be at least 3 characters`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name+"@"+tc.version, func(t *testing.T) {
+			err := ValidateDependency("dependencies", tc.name, tc.version)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %s", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestValidateDependencies(t *testing.T) {
 	if err := ValidateDependencies(map[string]string{"akismet": "1.2.3"}, "dependencies"); err != nil {
 		t.Fatalf("expected exact semver dependency to be valid, got %v", err)
