@@ -260,13 +260,13 @@ func (r *Resolver) resolveConflict(req dependencyRequest, existing Node) error {
 			return fmt.Errorf("invariant violation: existing version %s does not match root version %s for package %s", existing.Version, rootVersion, req.name)
 		}
 
-		reqV, err := semver.NewVersion(req.version)
+		reqV, err := semver.StrictNewVersion(req.version)
 		if err != nil {
 			// If not valid semver (e.g. dist-tag 'latest'), we can't strictly compare, assume conflict.
 			return fmt.Errorf("version conflict for %s: root pins %s, %s asks for %s (non-semver)", req.name, rootVersion, req.requestor, req.version)
 		}
 
-		rootV, err := semver.NewVersion(rootVersion)
+		rootV, err := semver.StrictNewVersion(rootVersion)
 		if err != nil {
 			// If root version is not valid semver, we can't strictly compare, assume conflict.
 			return fmt.Errorf("version conflict for %s: root pins %s (non-semver), %s asks for %s", req.name, rootVersion, req.requestor, req.version)
