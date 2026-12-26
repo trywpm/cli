@@ -20,7 +20,11 @@ func NewDistTagCommand(wpmCli command.Cli) *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(newAddCommand(wpmCli))
+	cmd.AddCommand(
+		newAddCommand(wpmCli),
+		newLsCommand(wpmCli),
+		newRmCommand(wpmCli),
+	)
 
 	return cmd
 }
