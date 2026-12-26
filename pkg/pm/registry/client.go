@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"go.wpm.so/cli/pkg/api"
 	"go.wpm.so/cli/pkg/pm/signatures"
@@ -15,6 +16,8 @@ import (
 )
 
 const (
+	MaxReadmeSize = 100 * 1024 // 100KiB
+
 	maxManifestSize        = 256 * 1024 // 256KB
 	contentTypeOctetStream = "application/octet-stream"
 )
@@ -29,7 +32,7 @@ type Client interface {
 	Whoami(ctx context.Context, token string) (string, error)
 	GetKeysJson(ctx context.Context) (signatures.Keys, error)
 	DownloadTarball(ctx context.Context, url string) (io.ReadCloser, error)
-	PutPackage(ctx context.Context, data *manifest.Package, tarball io.Reader) error
+	PutPackage(ctx context.Context, data *manifest.Package, readme string, tarball io.Reader) error
 	GetPackageManifest(ctx context.Context, packageName, versionOrTag string) (*manifest.Package, error)
 	AddDistTag(ctx context.Context, packageName, tag, version string) error
 }
@@ -53,8 +56,10 @@ func New(host, authToken, userAgent, cacheDir string, colorize bool, out io.Writ
 	return &client{api: apiClient}, nil
 }
 
-// PutPackage uploads a package to the registry
-func (c *client) PutPackage(ctx context.Context, data *manifest.Package, tarball io.Reader) error {
+// PutPackage uploads a package to the registry. The body is the manifest and
+// the readme, each prefixed with its length as a big-endian uint32, then the
+// tarball up to the end of the body.
+func (c *client) PutPackage(ctx context.Context, data *manifest.Package, readme string, tarball io.Reader) error {
 	manifestBytes, err := json.Marshal(data)
 	if err != nil {
 		return err
@@ -65,25 +70,25 @@ func (c *client) PutPackage(ctx context.Context, data *manifest.Package, tarball
 		return fmt.Errorf("manifest size exceeds %d bytes, refusing to continue", maxManifestSize)
 	}
 
-	lengthBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(lengthBytes, uint32(manifestLen))
+	readme = strings.ToValidUTF8(readme, "")
+	readmeLen := len(readme)
+	if readmeLen > MaxReadmeSize {
+		return fmt.Errorf("readme size exceeds %d bytes, refusing to continue", MaxReadmeSize)
+	}
 
-	bodyReader := io.MultiReader(
-		bytes.NewReader(lengthBytes),
-		bytes.NewReader(manifestBytes),
-		tarball,
-	)
-
-	totalContentLength := int64(4+manifestLen) + data.Dist.PackedSize
+	header := binary.BigEndian.AppendUint32(nil, uint32(manifestLen))
+	header = append(header, manifestBytes...)
+	header = binary.BigEndian.AppendUint32(header, uint32(readmeLen))
+	header = append(header, readme...)
 
 	return c.api.Do(
 		ctx,
 		http.MethodPut,
 		"/"+data.Name+"/"+data.Version,
-		bodyReader,
+		io.MultiReader(bytes.NewReader(header), tarball),
 		nil,
 		api.WithHeader(api.HeaderContentType, contentTypeOctetStream),
-		api.WithContentLength(totalContentLength),
+		api.WithContentLength(int64(len(header))+data.Dist.PackedSize),
 	)
 }
 
