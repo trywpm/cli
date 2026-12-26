@@ -26,6 +26,7 @@ import (
 	"go.wpm.so/cli/pkg/pm/wpmjson"
 	"go.wpm.so/cli/pkg/pm/wpmjson/manifest"
 	"go.wpm.so/cli/pkg/pm/wpmjson/types"
+	"go.wpm.so/cli/pkg/pm/wpmjson/validator"
 )
 
 const maxPackedSize int64 = 128 * 1024 * 1024 // 128MB
@@ -152,6 +153,9 @@ func runPublish(ctx context.Context, wpmCli command.Cli, opts publishOptions) er
 	visibility := types.PackageVisibility(opts.access)
 	if !visibility.Valid() {
 		return errors.New("access must be either public or private")
+	}
+	if err := validator.IsValidDistTag(opts.tag); err != nil {
+		return fmt.Errorf("invalid dist tag %q: %w", opts.tag, err)
 	}
 
 	wpmJson, err := wpmjson.Read(cwd)
