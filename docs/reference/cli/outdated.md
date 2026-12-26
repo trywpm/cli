@@ -47,7 +47,7 @@ by semver:
 | `(major update)`   | Major version changed; breaking changes are likely. | Red                |
 | `(minor update)`   | Minor version changed; new features, no breakage.   | Yellow             |
 | `(patch update)`   | Patch version changed; bug fixes only.              | Green              |
-| `(unknown update)` | Versions don't parse as semver; can't classify.     | Default            |
+| `(unknown update)` | Only the pre-release part changed.                  | Default            |
 
 When nothing is behind, `wpm outdated` prints `Already up-to-date!`.
 
@@ -67,6 +67,8 @@ When nothing is behind, `wpm outdated` prints `Already up-to-date!`.
 - `no wpm.lock found. Run 'wpm install' first to generate a lockfile`: the
   lockfile is missing. Install dependencies first so we have something to
   compare against.
+- `invalid version "<version>" for <name> in wpm.lock`: the lockfile entry is
+  not strict SemVer. Run `wpm install` to rewrite it.
 - Output stays empty with no `Already up-to-date!` line: every package in
   `wpm.json` is missing from `wpm.lock`. Run `wpm install` to seed the lockfile.
 

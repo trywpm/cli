@@ -43,6 +43,9 @@ func TestIsValidDistTag(t *testing.T) {
 		{"resembles range two digits", "12", true},
 		{"resembles range bare number", "100", true},
 		{"resembles range hyphen version", "1-0-0", true},
+		{"resembles range v prefix", "v10", true},
+		{"too short wildcard", "1x", true},
+		{"exact version", "1.2.3", true},
 	}
 
 	for _, tc := range tests {
@@ -67,6 +70,30 @@ func TestIsValidVersionWhitespace(t *testing.T) {
 	}
 }
 
+func TestIsValidVersion(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{"v prefix", "v1.2.3", true},
+		{"uppercase V prefix", "V1.2.3", true},
+		{"v in pre-release", "1.2.3-v2", false},
+		{"pre-release ending in tarball extension", "1.2.3-a.tar.zst", true},
+		{"build ending in tarball extension", "1.2.3+a.tar.zst", true},
+		{"tar.zst without a leading dot", "1.2.3-tar.zst", false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := IsValidVersion(tc.input)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("IsValidVersion(%q) error = %v, wantErr %v", tc.input, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestIsValidConstraint(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -74,7 +101,9 @@ func TestIsValidConstraint(t *testing.T) {
 		wantErr bool
 	}{
 		{"empty", "", true},
-		{"v prefix", "v1.0.0", true},
+		{"v prefix", "v1.0.0", false},
+		{"v prefix in range", ">=v6.0 <v7.0", false},
+		{"uppercase V prefix", ">=V6.0", true},
 		{"range", ">=1.0.0 <2.0.0", false},
 		{"leading whitespace", " >=1.0.0", true},
 		{"too long", strings.Repeat("1.0.0 ||", 12), true},
@@ -85,6 +114,38 @@ func TestIsValidConstraint(t *testing.T) {
 			err := IsValidConstraint(tc.input)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("IsValidConstraint(%q) error = %v, wantErr %v", tc.input, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestErrorListCount(t *testing.T) {
+	var errs ErrorList
+	errs.AddMsg("name", "is bad")
+	if got := errs.Error(); !strings.Contains(got, "(1 error):") {
+		t.Errorf("one error: got %q", got)
+	}
+
+	errs.AddMsg("version", "is bad")
+	if got := errs.Error(); !strings.Contains(got, "(2 errors):") {
+		t.Errorf("two errors: got %q", got)
+	}
+}
+
+func TestValidateDependencyMessages(t *testing.T) {
+	tests := []struct{ name, version, want string }{
+		{"akismet", "v", `dependencies[akismet]: version "v" must be a semantic version (X.Y.Z) without a 'v' prefix`},
+		{"akismet", "v1.2.3", `dependencies[akismet]: version "v1.2.3" must be a semantic version (X.Y.Z) without a 'v' prefix`},
+		{"akismet", "1.0", `dependencies[akismet]: version "1.0" must be a valid semantic version (X.Y.Z)`},
+		{"akismet", "", `dependencies[akismet]: version "" cannot be empty`},
+		{"ab", "1.0.0", `dependencies[ab]: package name must be at least 3 characters`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name+"@"+tc.version, func(t *testing.T) {
+			err := ValidateDependency("dependencies", tc.name, tc.version)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %s", err, tc.want)
 			}
 		})
 	}

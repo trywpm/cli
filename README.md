@@ -164,7 +164,7 @@ The `wpm.json` file defines your package and its dependencies:
 
 - `name`: Package name (lowercase, alphanumeric, hyphens)
 - `type`: Either `plugin` or `theme`
-- `version`: SemVer compatible version
+- `version`: SemVer compatible version (`X.Y.Z`, no `v` prefix)
 
 ### Optional Fields
 
@@ -173,8 +173,8 @@ The `wpm.json` file defines your package and its dependencies:
 - `license`: License identifier
 - `homepage`: URL to your package's homepage
 - `tags`: Keywords (maximum 5)
-- `dependencies`: Production dependencies
-- `devDependencies`: Development-only dependencies
+- `dependencies`: Production dependencies (exact `X.Y.Z` versions)
+- `devDependencies`: Development-only dependencies (exact `X.Y.Z` versions)
 - `requires`: Minimum requirements which the package supports
 - `config`: Custom configuration options
 

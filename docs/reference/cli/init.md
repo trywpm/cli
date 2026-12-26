@@ -117,9 +117,13 @@ Constraints applied automatically:
 - `dependencies` from `Requires Plugins` are each resolved against the
   registry's `latest` version and capped at 16. A self-reference, a package the
   registry does not have, or an entry with an unusable version is dropped.
-- `requires.wp` becomes `>=X` (and `<=Y` when `Tested up to` is also present and
-  different from `Requires`).
+- `requires.wp` becomes `>=X` (and `<=Y` when `Tested up to` is higher than
+  `Requires at least`).
 - `requires.php` becomes `>=X`.
+- Only the version number is read from the WordPress and PHP headers, so `v6.0`,
+  `WordPress 6.0`, `6.0+`, and `6.0 or higher` all become `>=6.0`. A value with
+  other text before the number is ignored.
+- A leading `v` or `V` is removed from the `Version` header.
 
 Any extracted field that still fails validation (invalid characters or malformed
 values) is dropped so the generated `wpm.json` is always valid.
@@ -130,7 +134,8 @@ errors. Pass `--version` to recover.
 ### Field validation rules
 
 Both modes validate `name`, `version`, `type`, and `license` before writing
-`wpm.json`. The full schema and its rules live in
+`wpm.json`. `--version` must be strict SemVer in both modes (`X.Y.Z`, no `v`
+prefix). The full schema and its rules live in
 [`wpm.json` reference](/fundamentals/wpm-json).
 
 ### Troubleshooting

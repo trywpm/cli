@@ -46,6 +46,7 @@ func runUninstall(ctx context.Context, wpmCli command.Cli, packages []string) er
 		Plain: "wpm uninstall v" + version.Version,
 		Fancy: aec.Bold.Apply("wpm uninstall") + " " + aec.LightBlackF.Apply("v"+version.Version),
 	})
+	wpmCli.Out().WriteString("\n")
 
 	contentDir := wpmjson.New().ContentDir()
 	if probe, _ := wpmjson.Read(cwd); probe != nil {
@@ -91,7 +92,6 @@ func runUninstall(ctx context.Context, wpmCli command.Cli, packages []string) er
 	}
 
 	if !changed {
-		wpmCli.Out().WriteString("\n")
 		_, _ = fmt.Fprintln(wpmCli.Out(), "No matching packages found to uninstall.")
 		return nil
 	}

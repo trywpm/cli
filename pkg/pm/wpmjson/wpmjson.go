@@ -129,17 +129,18 @@ func (c *Config) Validate() error {
 	return errs.Err()
 }
 
-// ValidateDependencyNames checks only the keys of dependencies / devDependencies.
-func (c *Config) ValidateDependencyNames() error {
+// ValidateDependencies checks the names and versions of dependencies / devDependencies.
+// It skips the MaxDependencies cap, which only applies to published packages.
+func (c *Config) ValidateDependencies() error {
 	var errs validator.ErrorList
 	if c.Dependencies != nil {
-		for name := range *c.Dependencies {
-			errs.Add(fmt.Sprintf("dependencies[%s]", name), validator.IsValidPackageName(name))
+		for name, version := range *c.Dependencies {
+			errs.MustMerge(validator.ValidateDependency("dependencies", name, version))
 		}
 	}
 	if c.DevDependencies != nil {
-		for name := range *c.DevDependencies {
-			errs.Add(fmt.Sprintf("devDependencies[%s]", name), validator.IsValidPackageName(name))
+		for name, version := range *c.DevDependencies {
+			errs.MustMerge(validator.ValidateDependency("devDependencies", name, version))
 		}
 	}
 	return errs.Err()

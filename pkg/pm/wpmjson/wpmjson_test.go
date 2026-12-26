@@ -1,10 +1,12 @@
 package wpmjson
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"go.wpm.so/cli/pkg/pm/wpmjson/types"
+	"go.wpm.so/cli/pkg/pm/wpmjson/validator"
 )
 
 func baseConfig() *Config {
@@ -75,4 +77,59 @@ func TestConfigValidateDependencyIntegrity(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
+}
+
+func TestConfigValidateVPrefix(t *testing.T) {
+	tests := []struct {
+		field   string
+		mutate  func(*Config)
+		wantErr bool
+	}{
+		{"version", func(c *Config) { c.Version = "v1.0.0" }, true},
+		{"dependencies", func(c *Config) { c.Dependencies = &types.Dependencies{"dep-a": "v1.0.0"} }, true},
+		{"devDependencies", func(c *Config) { c.DevDependencies = &types.Dependencies{"dep-a": "v1.0.0"} }, true},
+		{"requires", func(c *Config) { c.Requires = &types.Requires{WP: "v6.0", PHP: ">=v7.4 <v9"} }, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.field, func(t *testing.T) {
+			cfg := baseConfig()
+			tc.mutate(cfg)
+			if err := cfg.Validate(); (err != nil) != tc.wantErr {
+				t.Fatalf("Validate() error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestConfigValidateDependencies(t *testing.T) {
+	overCap := types.Dependencies{}
+	for i := range validator.MaxDependencies + 1 {
+		overCap[fmt.Sprintf("dep-%02d", i)] = "1.0.0"
+	}
+
+	tests := []struct {
+		name    string
+		deps    types.Dependencies
+		wantErr bool
+	}{
+		{"exact version", types.Dependencies{"dep-a": "1.0.0"}, false},
+		{"more than the publish cap", overCap, false},
+		{"v prefix", types.Dependencies{"dep-a": "v1.0.0"}, true},
+		{"dist tag", types.Dependencies{"dep-a": "latest"}, true},
+		{"bad name", types.Dependencies{"../dep": "1.0.0"}, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for field, cfg := range map[string]*Config{
+				"dependencies":    {Dependencies: &tc.deps},
+				"devDependencies": {DevDependencies: &tc.deps},
+			} {
+				if err := cfg.ValidateDependencies(); (err != nil) != tc.wantErr {
+					t.Errorf("%s: ValidateDependencies() error = %v, wantErr %v", field, err, tc.wantErr)
+				}
+			}
+		})
+	}
 }

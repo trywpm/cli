@@ -67,8 +67,8 @@ func Run(ctx context.Context, cwd string, wpmCli command.Cli, opts RunOptions) e
 	if wpmCfg == nil {
 		return errors.New("wpm.json config is required")
 	}
-	if err := wpmCfg.ValidateDependencyNames(); err != nil {
-		return fmt.Errorf("invalid dependency name in wpm.json: %w", err)
+	if err := wpmCfg.ValidateDependencies(); err != nil {
+		return err
 	}
 
 	lock, err := wpmlock.Read(cwd)
@@ -92,9 +92,6 @@ func Run(ctx context.Context, cwd string, wpmCli command.Cli, opts RunOptions) e
 	if err != nil {
 		return err
 	}
-
-	// Add empty line after resolution output for better readability
-	wpmCli.Out().WriteString("\n")
 
 	// absBinDir := filepath.Join(cwd, wpmCfg.BinDir())
 	absContentDir := filepath.Join(cwd, wpmCfg.ContentDir())

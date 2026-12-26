@@ -66,9 +66,6 @@ func IsValidVersion(v string) error {
 	if v == "" {
 		return errors.New("cannot be empty")
 	}
-	if len(v) < 5 {
-		return errors.New("must be at least 5 characters")
-	}
 	if len(v) > 64 {
 		return errors.New("must be at most 64 characters")
 	}
@@ -76,7 +73,11 @@ func IsValidVersion(v string) error {
 		return errors.New("cannot contain leading or trailing whitespace")
 	}
 	if strings.HasPrefix(v, "v") {
-		return errors.New("cannot start with 'v'")
+		return errors.New("must be a semantic version (X.Y.Z) without a 'v' prefix")
+	}
+	// The registry serves any path with this ending as a tarball.
+	if strings.HasSuffix(v, ".tar.zst") {
+		return errors.New("cannot end with '.tar.zst'")
 	}
 	if _, err := semver.StrictNewVersion(v); err != nil {
 		return errors.New("must be a valid semantic version (X.Y.Z)")
@@ -129,9 +130,6 @@ func IsValidConstraint(v string) error {
 	}
 	if v != strings.TrimSpace(v) {
 		return errors.New("constraint cannot contain leading or trailing whitespace")
-	}
-	if strings.HasPrefix(v, "v") {
-		return errors.New("constraint cannot start with 'v'")
 	}
 	if _, err := semver.NewConstraint(v); err != nil {
 		return errors.New("invalid version constraint")
@@ -198,7 +196,21 @@ func IsValidAuthor(author string) error {
 	return IsSafeString(author)
 }
 
-// ValidateDependencies checks the validity of dependency names and constraints.
+// ValidateDependency checks the name and the exact version of one dependency.
+func ValidateDependency(fieldName, name, version string) error {
+	var errs ErrorList
+	field := fmt.Sprintf("%s[%s]", fieldName, name)
+
+	if err := IsValidPackageName(name); err != nil {
+		errs.Add(field, fmt.Errorf("package name %w", err))
+	}
+	if err := IsValidVersion(version); err != nil {
+		errs.Add(field, fmt.Errorf("version %q %w", version, err))
+	}
+	return errs.Err()
+}
+
+// ValidateDependencies checks the number of dependencies and each entry.
 func ValidateDependencies(deps map[string]string, fieldName string) error {
 	if deps == nil {
 		return nil
@@ -210,15 +222,9 @@ func ValidateDependencies(deps map[string]string, fieldName string) error {
 	}
 
 	for name, version := range deps {
-		if err := IsValidPackageName(name); err != nil {
-			errs.Add(fmt.Sprintf("%s[%s]", fieldName, name), err)
-		}
-
-		// Dependencies version must be strict semver.
-		if err := IsValidVersion(version); err != nil {
-			errs.Add(fmt.Sprintf("%s[%s]", fieldName, name), err)
-		}
+		errs.MustMerge(ValidateDependency(fieldName, name, version))
 	}
+
 	return errs.Err()
 }
 

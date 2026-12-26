@@ -3,8 +3,10 @@ package init
 import (
 	"context"
 	"fmt"
+	"io"
 	"testing"
 
+	"go.wpm.so/cli/cli/command"
 	"go.wpm.so/cli/pkg/pm/wpmjson"
 	"go.wpm.so/cli/pkg/pm/wpmjson/types"
 	"go.wpm.so/cli/pkg/pm/wpmjson/validator"
@@ -135,5 +137,66 @@ func TestResolveRequiredPluginsLowercasesSlugs(t *testing.T) {
 	}
 	if _, ok := deps["WooCommerce"]; ok {
 		t.Error("expected the original mixed-case key to be absent")
+	}
+}
+
+func TestBuildRequires(t *testing.T) {
+	tests := []struct {
+		name            string
+		wp, php, tested string
+		wantWP, wantPHP string
+	}{
+		{"plain versions", "6.0", "7.4", "6.8", ">=6.0 <=6.8", ">=7.4"},
+		{"tested lower than minimum", "6.8", "", "6.0", ">=6.8", ""},
+		{"tested equal to minimum", "6.0", "", "6.0.0", ">=6.0", ""},
+		{"no tested version", "6.0", "", "", ">=6.0", ""},
+		{"no minimum", "", "", "6.8", "", ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildRequires(tc.wp, tc.php, tc.tested)
+			if got.WP != tc.wantWP || got.PHP != tc.wantPHP {
+				t.Errorf("got wp %q and php %q, want %q and %q", got.WP, got.PHP, tc.wantWP, tc.wantPHP)
+			}
+		})
+	}
+}
+
+func TestResolveConfigVersion(t *testing.T) {
+	tests := []struct {
+		name    string
+		flag    string
+		header  string
+		want    string
+		wantErr bool
+	}{
+		{"header v prefix is stripped", "", "v1.2", "1.2.0", false},
+		{"flag wins over header", "2.0.0", "v1.2", "2.0.0", false},
+		{"flag v prefix is rejected", "v2.0.0", "1.2.0", "", true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			wpmCli, err := command.NewWpmCli(command.WithCombinedStreams(io.Discard))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cfg := wpmjson.New()
+			cfg.Name = "my-plugin"
+			cfg.Type = types.TypePlugin
+
+			err = resolveConfigVersion(wpmCli, cfg, &initOptions{version: tc.flag}, tc.header)
+			if err == nil {
+				err = cfg.Validate()
+			}
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && cfg.Version != tc.want {
+				t.Errorf("version = %q, want %q", cfg.Version, tc.want)
+			}
+		})
 	}
 }

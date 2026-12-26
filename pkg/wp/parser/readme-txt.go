@@ -127,11 +127,11 @@ func (p *ReadmeParser) applyHeaderValue(canonicalKey, value string) {
 	case "tags":
 		p.Tags = parseCommaSeparatedList(value)
 	case "requires":
-		p.Requires = value
+		p.Requires = parsePlatformVersion(value)
 	case "tested":
-		p.Tested = value
+		p.Tested = parsePlatformVersion(value)
 	case "requires_php":
-		p.RequiresPHP = value
+		p.RequiresPHP = parsePlatformVersion(value)
 	case "stable_tag":
 		p.StableTag = value
 	case "license":

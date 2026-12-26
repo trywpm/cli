@@ -67,6 +67,7 @@ func runOutdated(ctx context.Context, wpmCli command.Cli) error {
 		Plain: "wpm outdated v" + version.Version,
 		Fancy: aec.Bold.Apply("wpm outdated") + " " + aec.LightBlackF.Apply("v"+version.Version),
 	})
+	wpmCli.Out().WriteString("\n")
 
 	var checks []depCheck
 
@@ -93,8 +94,6 @@ func runOutdated(ctx context.Context, wpmCli command.Cli) error {
 	if err != nil {
 		return err
 	}
-
-	wpmCli.Out().WriteString("\n")
 
 	if len(results) == 0 {
 		wpmCli.Out().WriteString("Already up-to-date!\n")
@@ -149,19 +148,24 @@ func findOutdatedPackages(ctx context.Context, wpmCli command.Cli, checks []depC
 				return fmt.Errorf("failed to fetch package %s@%s: %w", check.name, "latest", err)
 			}
 
-			currentVer, err1 := semver.NewVersion(check.version)
-			latestVer, err2 := semver.NewVersion(manifest.Version)
+			currentVer, err := semver.StrictNewVersion(check.version)
+			if err != nil {
+				return fmt.Errorf("invalid version %q for %s in wpm.lock: %w", check.version, check.name, err)
+			}
 
-			if err1 == nil && err2 == nil && latestVer.GreaterThan(currentVer) {
-				diff := getDiffType(check.version, manifest.Version)
+			latestVer, err := semver.StrictNewVersion(manifest.Version)
+			if err != nil {
+				return fmt.Errorf("invalid latest version %q for %s: %w", manifest.Version, check.name, err)
+			}
 
+			if latestVer.GreaterThan(currentVer) {
 				info := outdatedInfo{
 					name:     check.name,
 					current:  check.version,
 					latest:   manifest.Version,
 					pkgType:  string(manifest.Type),
 					isDev:    check.isDev,
-					diffType: diff,
+					diffType: getDiffType(currentVer, latestVer),
 				}
 
 				mu.Lock()
@@ -180,21 +184,14 @@ func findOutdatedPackages(ctx context.Context, wpmCli command.Cli, checks []depC
 	return results, nil
 }
 
-func getDiffType(current, latest string) string {
-	currV, err1 := semver.NewVersion(current)
-	latestV, err2 := semver.NewVersion(latest)
-
-	if err1 != nil || err2 != nil {
-		return "unknown"
-	}
-
-	if latestV.Major() > currV.Major() {
+func getDiffType(current, latest *semver.Version) string {
+	if latest.Major() > current.Major() {
 		return "major"
 	}
-	if latestV.Minor() > currV.Minor() {
+	if latest.Minor() > current.Minor() {
 		return "minor"
 	}
-	if latestV.Patch() > currV.Patch() {
+	if latest.Patch() > current.Patch() {
 		return "patch"
 	}
 
