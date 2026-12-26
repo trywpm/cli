@@ -28,10 +28,7 @@ import (
 	"go.wpm.so/cli/pkg/pm/wpmjson/types"
 )
 
-const (
-	maxReadmeSize       = 100 * 1024        // 100KB
-	maxPackedSize int64 = 128 * 1024 * 1024 // 128MB
-)
+const maxPackedSize int64 = 128 * 1024 * 1024 // 128MB
 
 type publishOptions struct {
 	dryRun  bool
@@ -93,10 +90,10 @@ func pack(ctx context.Context, path string, opts publishOptions, out *output.Out
 	return tar, nil
 }
 
-func getReadme(dirPath string) (string, error) {
+func getReadme(dirPath string) (readme string, size int64, err error) {
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	for _, entry := range entries {
@@ -110,23 +107,27 @@ func getReadme(dirPath string) (string, error) {
 			//nolint:gosec // This is a CLI tool safely reading from the local workspace
 			f, err := os.Open(fullPath)
 			if err != nil {
-				return "", err
+				return "", 0, err
 			}
 			defer func() {
 				_ = f.Close()
 			}()
 
-			// Limit readme size to maxReadmeSize.
-			data, err := io.ReadAll(io.LimitReader(f, maxReadmeSize))
+			info, err := f.Stat()
 			if err != nil {
-				return "", err
+				return "", 0, err
 			}
 
-			return string(data), nil
+			data, err := io.ReadAll(io.LimitReader(f, registry.MaxReadmeSize))
+			if err != nil {
+				return "", 0, err
+			}
+
+			return string(data), info.Size(), nil
 		}
 	}
 
-	return "", nil
+	return "", 0, nil
 }
 
 type tarballSizeCounter struct {
@@ -189,8 +190,13 @@ func runPublish(ctx context.Context, wpmCli command.Cli, opts publishOptions) er
 		return errors.New("tarball size is zero, cannot publish empty package")
 	}
 
+	readme, readmeSize, err := getReadme(cwd)
+	if err != nil {
+		return fmt.Errorf("failed to read readme file: %w", err)
+	}
+
 	dgst := digester.Digest()
-	printPublishSummary(wpmCli, opts, counter.total, tarballer, dgst)
+	printPublishSummary(wpmCli, opts, counter.total, tarballer, readmeSize, dgst)
 
 	if opts.dryRun {
 		_, _ = fmt.Fprintf(wpmCli.Err(), "dry run complete, %s@%s is ready to be published\n", wpmJson.Name, wpmJson.Version)
@@ -206,13 +212,8 @@ func runPublish(ctx context.Context, wpmCli command.Cli, opts publishOptions) er
 		return err
 	}
 
-	readme, err := getReadme(cwd)
-	if err != nil {
-		return fmt.Errorf("failed to read readme file: %w", err)
-	}
-
-	pkgManifest := buildManifest(wpmJson, opts, visibility, dgst, counter.total, tarballer, readme)
-	if err = uploadPackage(ctx, wpmCli, registryClient, pkgManifest, tempFile); err != nil {
+	pkgManifest := buildManifest(wpmJson, opts, visibility, dgst, counter.total, tarballer)
+	if err = uploadPackage(ctx, wpmCli, registryClient, pkgManifest, readme, tempFile); err != nil {
 		return err
 	}
 
@@ -255,7 +256,7 @@ func packIntoTarball(wpmCli command.Cli, opts publishOptions, tarballer *archive
 	return wpmCli.Progress().RunWithProgress("packing tarball", packFn, wpmCli.Err())
 }
 
-func printPublishSummary(wpmCli command.Cli, opts publishOptions, packedBytes int64, tarballer *archive.Tarballer, dgst digest.Digest) {
+func printPublishSummary(wpmCli command.Cli, opts publishOptions, packedBytes int64, tarballer *archive.Tarballer, readmeSize int64, dgst digest.Digest) {
 	c := func(a aec.ANSI, s string) string {
 		if !wpmCli.Err().IsColorEnabled() {
 			return s
@@ -267,10 +268,20 @@ func printPublishSummary(wpmCli command.Cli, opts publishOptions, packedBytes in
 	packedSize := units.HumanSize(float64(packedBytes))
 	unpackedSize := units.HumanSize(float64(tarballer.UnpackedSize()))
 
+	readme := units.HumanSize(float64(readmeSize))
+	switch {
+	case readmeSize == 0:
+		readme = "none"
+	case readmeSize > registry.MaxReadmeSize:
+		note := fmt.Sprintf("(exceeds limit, will be truncated to %s)", units.BytesSize(registry.MaxReadmeSize))
+		readme += " " + c(aec.YellowF, note)
+	}
+
 	_, _ = fmt.Fprintf(w, "├─ %s:\t%s\n", c(aec.LightBlueF, "Tag"), opts.tag)
 	_, _ = fmt.Fprintf(w, "├─ %s:\t%s\n", c(aec.LightBlueF, "Access"), opts.access)
 	_, _ = fmt.Fprintf(w, "├─ %s:\t%d\n", c(aec.LightBlueF, "Files"), tarballer.FileCount())
 	_, _ = fmt.Fprintf(w, "├─ %s:\t%s %s\n", c(aec.LightBlueF, "Size"), packedSize, c(aec.Faint, fmt.Sprintf("(%s unpacked)", unpackedSize)))
+	_, _ = fmt.Fprintf(w, "├─ %s:\t%s\n", c(aec.LightBlueF, "Readme"), readme)
 	_, _ = fmt.Fprintf(w, "└─ %s:\t%s\n", c(aec.LightBlueF, "Digest"), dgst)
 
 	_ = w.Flush()
@@ -292,7 +303,6 @@ func buildManifest(
 	dgst digest.Digest,
 	packedBytes int64,
 	tarballer *archive.Tarballer,
-	readme string,
 ) *manifest.Package {
 	return &manifest.Package{
 		Name:            wpmJson.Name,
@@ -315,18 +325,17 @@ func buildManifest(
 		},
 		Wpm:        version.Version,
 		Visibility: visibility,
-		Readme:     readme,
 	}
 }
 
-func uploadPackage(ctx context.Context, wpmCli command.Cli, registryClient registry.Client, pkgManifest *manifest.Package, tempFile *os.File) error {
+func uploadPackage(ctx context.Context, wpmCli command.Cli, registryClient registry.Client, pkgManifest *manifest.Package, readme string, tempFile *os.File) error {
 	return wpmCli.Progress().RunWithProgress(
 		"publishing package",
 		func() error {
 			if _, err := tempFile.Seek(0, io.SeekStart); err != nil {
 				return fmt.Errorf("failed to seek to beginning of tarball: %w", err)
 			}
-			return registryClient.PutPackage(ctx, pkgManifest, tempFile)
+			return registryClient.PutPackage(ctx, pkgManifest, readme, tempFile)
 		},
 		wpmCli.Err(),
 	)
