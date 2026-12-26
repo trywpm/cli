@@ -184,7 +184,7 @@ func extractPackageHeaders(wpmCli command.Cli, cwd string, opts *initOptions) (m
 }
 
 // resolveConfigVersion fills wpmCfg.Version from --version or the extracted
-// header, warns on mismatch, and normalizes to strict semver.
+// header and warns on mismatch.
 func resolveConfigVersion(wpmCli command.Cli, wpmCfg *wpmjson.Config, opts *initOptions, extractedVersion string) error {
 	switch {
 	case opts.version != "":
@@ -199,13 +199,12 @@ func resolveConfigVersion(wpmCli command.Cli, wpmCfg *wpmjson.Config, opts *init
 				),
 			})
 		}
+		return nil
 	case extractedVersion == "":
 		return errors.New("unable to determine version; please specify it with --version")
-	default:
-		wpmCfg.Version = extractedVersion
 	}
 
-	v, err := version.Normalize(wpmCfg.Version)
+	v, err := version.Normalize(extractedVersion)
 	if err != nil {
 		return errors.New("invalid version format: " + err.Error())
 	}
@@ -739,17 +738,17 @@ func sanitizeStringList(items []string, maxItems, minLen, maxLen int) []string {
 	return slices.Compact(valid)
 }
 
-// buildRequires constructs the runtime requires from raw WP/PHP constraint
-// strings plus an optional "tested up to" upper bound on the WP range.
+// buildRequires constructs the runtime requires from the WP/PHP versions in the
+// project headers.
 func buildRequires(wpRequires, phpRequires, testedUpTo string) *types.Requires {
 	requires := &types.Requires{}
-	if wpRequires != "" {
-		if _, err := semver.NewConstraint(wpRequires); err == nil {
-			requires.WP = ">=" + wpRequires
-		}
-		if _, err := semver.NewVersion(testedUpTo); err == nil && wpRequires != testedUpTo {
+	if _, err := semver.NewConstraint(wpRequires); err == nil {
+		requires.WP = ">=" + wpRequires
+
+		minimum, minErr := semver.NewVersion(wpRequires)
+		tested, testedErr := semver.NewVersion(testedUpTo)
+		if minErr == nil && testedErr == nil && tested.GreaterThan(minimum) {
 			requires.WP += " <=" + testedUpTo
-			requires.WP = strings.TrimSpace(requires.WP)
 		}
 	}
 	if phpRequires != "" {
