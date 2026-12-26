@@ -36,5 +36,4 @@ type Package struct {
 	Dist            Dist                    `json:"dist"`
 	Wpm             string                  `json:"_wpm"`
 	Visibility      types.PackageVisibility `json:"visibility"`
-	Readme          string                  `json:"readme,omitempty"`
 }

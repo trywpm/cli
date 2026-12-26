@@ -48,13 +48,13 @@ present, everything in the directory is packed.
 
 Two soft limits apply:
 
-| Limit          | Cap     | Behavior on overrun                                 |
-| :------------- | :------ | :-------------------------------------------------- |
-| `readme.md`    | 50 KiB  | Content is truncated; the rest is dropped silently. |
-| Packed tarball | 128 MiB | Publishing aborts before upload.                    |
+| Limit          | Cap     | Behavior on overrun                                  |
+| :------------- | :------ | :--------------------------------------------------- |
+| `readme.md`    | 100 KiB | Only the first 100 KiB is sent; the summary says so. |
+| Packed tarball | 128 MiB | Publishing aborts before upload.                     |
 
-A `readme.md` (case-insensitive match) at the project root is read and attached
-to the published manifest so the registry can render it. An empty tarball (zero
+A `readme.md` (case-insensitive match) at the project root is read and uploaded
+alongside the manifest so the registry can render it. An empty tarball (zero
 bytes after packing) is rejected.
 
 ### Summary block
@@ -66,7 +66,8 @@ packed:
 ├─ Tag:     latest
 ├─ Access:  private
 ├─ Files:   42
-├─ Size:    1.5 MB (3.4 MB unpacked)
+├─ Size:    1.5MB (3.4MB unpacked)
+├─ Readme:  14.3kB
 └─ Digest:  9j6Q7l8s...=
 ```
 
@@ -138,9 +139,9 @@ confirm that `.wpmignore` is excluding the right things.
 - Validation errors mentioning a specific field (`name`, `version`, `license`,
   ...): fix the field in `wpm.json` and re-run. See `wpm init` for the rules.
 - **Readme not showing on the registry**: the file must be named `readme.md`
-  (case-insensitive) at the project root, and under 50 KiB. Content beyond that
-  is dropped silently. `wpm publish --verbose` shows whether the readme made it
-  into the tarball.
+  (case-insensitive) at the project root. The `Readme` row in the summary shows
+  its size, or `none` if there is nothing to upload. Content beyond 100 KiB is
+  truncated.
 
 ## Examples
 
@@ -153,7 +154,8 @@ $ wpm publish
 ├─ Tag:     latest
 ├─ Access:  private
 ├─ Files:   42
-├─ Size:    1.5 MB (3.4 MB unpacked)
+├─ Size:    1.5MB (3.4MB unpacked)
+├─ Readme:  14.3kB
 └─ Digest:  9j6Q7l8s...=
 
 ✔ published my-plugin@1.0.0
@@ -167,7 +169,8 @@ $ wpm publish --dry-run
 ├─ Tag:     latest
 ├─ Access:  private
 ├─ Files:   42
-├─ Size:    1.5 MB (3.4 MB unpacked)
+├─ Size:    1.5MB (3.4MB unpacked)
+├─ Readme:  14.3kB
 └─ Digest:  9j6Q7l8s...=
 
 dry run complete, my-plugin@1.0.0 is ready to be published
@@ -197,15 +200,16 @@ doing its job.
 $ wpm publish --verbose --dry-run
 📦 my-plugin@1.0.0
 
-packed 2.1 KB   wpm.json
-packed 14.3 KB  readme.md
-packed 1.2 MB   src/main.php
+packed 2.1kB   wpm.json
+packed 14.3kB  readme.md
+packed 1.2MB   src/main.php
 ...
 
 ├─ Tag:     latest
 ├─ Access:  private
 ├─ Files:   42
-├─ Size:    1.5 MB (3.4 MB unpacked)
+├─ Size:    1.5MB (3.4MB unpacked)
+├─ Readme:  14.3kB
 └─ Digest:  9j6Q7l8s...=
 
 dry run complete, my-plugin@1.0.0 is ready to be published
