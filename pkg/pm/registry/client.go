@@ -35,6 +35,8 @@ type Client interface {
 	PutPackage(ctx context.Context, data *manifest.Package, readme string, tarball io.Reader) error
 	GetPackageManifest(ctx context.Context, packageName, versionOrTag string) (*manifest.Package, error)
 	AddDistTag(ctx context.Context, packageName, tag, version string) error
+	ListDistTags(ctx context.Context, packageName string) (map[string]string, error)
+	RemoveDistTag(ctx context.Context, packageName, tag string) error
 }
 
 var _ Client = &client{}
@@ -110,6 +112,24 @@ func (c *client) AddDistTag(ctx context.Context, packageName, tag, version strin
 		bytes.NewReader(body),
 		nil,
 	)
+}
+
+// ListDistTags returns the version each distribution tag of a package points at.
+func (c *client) ListDistTags(ctx context.Context, packageName string) (map[string]string, error) {
+	var doc struct {
+		DistTags map[string]string `json:"dist-tags"`
+	}
+
+	if err := c.api.Do(ctx, http.MethodGet, "/"+packageName, nil, &doc); err != nil {
+		return nil, err
+	}
+
+	return doc.DistTags, nil
+}
+
+// RemoveDistTag removes a distribution tag from a package in the registry.
+func (c *client) RemoveDistTag(ctx context.Context, packageName, tag string) error {
+	return c.api.Do(ctx, http.MethodDelete, "/-/dist-tags/"+packageName+"/"+tag, nil, nil)
 }
 
 // GetPackageManifest retrieves a package manifest from the registry
