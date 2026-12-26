@@ -13,6 +13,8 @@ Manage package distribution tags
 | Name                     | Description                           |
 |:-------------------------|:--------------------------------------|
 | [`add`](dist-tag_add.md) | Point a dist tag at a package version |
+| [`ls`](dist-tag_ls.md)   | List the dist tags of a package       |
+| [`rm`](dist-tag_rm.md)   | Remove a dist tag from a package      |
 
 
 
