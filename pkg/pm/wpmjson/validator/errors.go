@@ -52,8 +52,13 @@ func (e ErrorList) Err() error {
 }
 
 func (e ErrorList) Error() string {
+	noun := "errors"
+	if len(e) == 1 {
+		noun = "error"
+	}
+
 	var b strings.Builder
-	fmt.Fprintf(&b, "error: wpm.json validation failed (%d errors):\n", len(e))
+	fmt.Fprintf(&b, "error: wpm.json validation failed (%d %s):\n", len(e), noun)
 	for _, err := range e {
 		fmt.Fprintf(&b, "error:    %s\n", err.Error())
 	}
