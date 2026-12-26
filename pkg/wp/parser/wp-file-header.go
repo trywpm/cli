@@ -66,6 +66,20 @@ var themeFileHeaders = map[string]string{
 
 var headerCleanupRe = regexp.MustCompile(`\s*(?:\*\/|\?>).*`)
 
+// platformVersionRe captures the version at the start of a header value.
+// Text after it is ignored, so "6.0 or higher" gives 6.0.
+var platformVersionRe = regexp.MustCompile(`(?i)^\s*(?:>=\s*)?(?:(?:wordpress|wp|php)\s*)?v?\s*(\d+(?:\.\d+){0,2})`)
+
+// parsePlatformVersion returns the version in a WordPress or PHP version header,
+// or an empty string when there is none.
+func parsePlatformVersion(value string) string {
+	match := platformVersionRe.FindStringSubmatch(value)
+	if match == nil {
+		return ""
+	}
+	return match[1]
+}
+
 // getRawFileHeaders reads the first part of a file and extracts raw header values.
 // Returns nil map if filePath has wrong extension or does not exist.
 func getRawFileHeaders(filePath, expectedExtension string, headerSpecs map[string]string) map[string]string {
@@ -140,8 +154,8 @@ func GetPluginHeaders(filePath string) (PluginFileHeaders, error) {
 		License:         rawHeaders["License"],
 		PluginURI:       rawHeaders["PluginURI"],
 		Version:         rawHeaders["Version"],
-		RequiresWP:      rawHeaders["RequiresWP"],
-		RequiresPHP:     rawHeaders["RequiresPHP"],
+		RequiresWP:      parsePlatformVersion(rawHeaders["RequiresWP"]),
+		RequiresPHP:     parsePlatformVersion(rawHeaders["RequiresPHP"]),
 		Tags:            parseCommaSeparatedList(rawHeaders["Tags"]),
 		RequiresPlugins: parseCommaSeparatedList(rawHeaders["RequiresPlugins"]),
 	}
@@ -163,8 +177,8 @@ func GetThemeHeaders(filePath string) (ThemeFileHeaders, error) {
 		License:     rawHeaders["License"],
 		ThemeURI:    rawHeaders["ThemeURI"],
 		Version:     rawHeaders["Version"],
-		RequiresWP:  rawHeaders["RequiresWP"],
-		RequiresPHP: rawHeaders["RequiresPHP"],
+		RequiresWP:  parsePlatformVersion(rawHeaders["RequiresWP"]),
+		RequiresPHP: parsePlatformVersion(rawHeaders["RequiresPHP"]),
 		Tags:        parseCommaSeparatedList(rawHeaders["Tags"]),
 	}
 
