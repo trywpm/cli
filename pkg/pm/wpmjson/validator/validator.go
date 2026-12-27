@@ -112,12 +112,13 @@ func IsValidHomepage(homepage string) error {
 	if err != nil {
 		return errors.New("must be a valid URL")
 	}
-
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return errors.New("URL scheme must be http or https")
 	}
-
-	return nil
+	if strings.ContainsFunc(homepage, func(r rune) bool { return !unicode.IsPrint(r) }) {
+		return errors.New(unsafeStringMsg)
+	}
+	return IsSafeString(homepage)
 }
 
 // IsValidConstraint checks if the version constraint string is valid.
