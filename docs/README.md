@@ -1,11 +1,12 @@
 # Writing wpm docs
 
-Every command in `cli/command/` has a matching reference file in `docs/cli/`.
+Every command in `cli/command/` has a matching reference file in
+`docs/reference/cli/`.
 
 Nested commands use underscores:
 
-- `wpm auth` → `docs/cli/auth.md`
-- `wpm auth login` → `docs/cli/auth_login.md`
+- `wpm auth` → `docs/reference/cli/auth.md`
+- `wpm auth login` → `docs/reference/cli/auth_login.md`
 
 ## File structure
 
@@ -109,7 +110,7 @@ Avoid introducing new top-level `##` sections.
    - `## Description`
    - `## Examples`
 
-   in `docs/cli/<name>.md`.
+   in `docs/reference/cli/<name>.md`.
 
 4. Commit the Go changes and Markdown updates together.
 
@@ -143,24 +144,17 @@ Fix the Markdown and regenerate.
 
 ## Other reference docs
 
-Non-CLI topics live in their own directories under `docs/`.
-
-Each topic directory contains an `index.md` overview plus any related pages:
+Non-CLI topics go in their own directories under `docs/`, each with an
+`index.md` overview plus any related pages. There are none yet:
 
 ```text
 docs/
 ├── README.md
-├── cli/
-├── wpm-json/
-│   ├── index.md
-│   ├── dependencies.md
-│   └── scripts.md
-└── wpmignore/
-    ├── index.md
-    └── patterns.md
+└── reference/
+    └── cli/
 ```
 
-These files are plain Markdown.
+Topic files are plain Markdown.
 
 Unlike CLI reference docs:
 

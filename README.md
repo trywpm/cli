@@ -201,7 +201,9 @@ node_modules/
 
 ## Documentation
 
-Please refer to [https://wpm.so/docs](https://wpm.so/docs) for documentation on how to use `wpm`. Please note that `wpm` is still under active development, so expect breaking changes as we work toward a stable release.
+Please refer to [https://wpm.so/docs](https://wpm.so/docs) for documentation on
+how to use `wpm`. Please note that `wpm` is still under active development, so
+expect breaking changes as we work toward a stable release.
 
 ## Support
 
