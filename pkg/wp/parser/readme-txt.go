@@ -1,508 +1,360 @@
 package parser
 
 import (
-	"fmt"
-	"regexp"
-	"sort"
-	"strconv"
+	"cmp"
+	"slices"
 	"strings"
-
-	"golang.org/x/text/cases"
-	"golang.org/x/text/language"
 )
 
-// Constants for known section keys.
+// maxShortDescription is the longest short description that fits in wpm.json.
+// Longer ones are kept in the body so that no text is lost.
+const maxShortDescription = 512
+
+// Readme is a parsed WordPress readme.txt.
+//
+// Versions are bare version numbers; a value without one is left empty. The other
+// fields are untrusted plain text: they may hold "<" and "&" and must be escaped
+// when placed into HTML.
+type Readme struct {
+	ShortDescription string
+	Tags             []string
+	Requires         string
+	Tested           string
+	RequiresPHP      string
+	License          string
+
+	// Sections holds the body in source order.
+	Sections []Section
+
+	hasHeaders bool
+
+	// intro is the text that is only in ShortDescription, not in the body.
+	intro []string
+
+	// description is the value of a "Description" header, copied from the main
+	// plugin file. It only stands in for a missing short description.
+	description string
+}
+
+type headerKey uint8
+
 const (
-	sectionDescription              = "description"
-	sectionInstallation             = "installation"
-	sectionFAQ                      = "faq"
-	sectionFrequentlyAskedQuestions = "frequently_asked_questions"
-	sectionScreenshots              = "screenshots"
-	sectionScreenshot               = "screenshot"
-	sectionChangelog                = "changelog"
-	sectionChangeLog                = "change_log"
-	sectionUpgradeNotice            = "upgrade_notice"
+	headerNone    headerKey = iota // not a "Key: value" line
+	headerUnknown                  // may as well be a sentence with a colon
+	headerForeign                  // known, but not specific to readmes
+	headerDescription
+	headerLicense
+
+	// Only WordPress readmes have the headers from here on.
+	headerReadme // known, but its value is not used
+	headerTags
+	headerRequires
+	headerTested
+	headerRequiresPHP
 )
 
-var screenshotLineRegex = regexp.MustCompile(`^(\d+)\.\s+(.+)$`)
+// readmeHeaders holds the names WordPress.org knows. The names below them are not
+// official, but published readmes have them in and right after the header block.
+var readmeHeaders = map[string]headerKey{
+	"contributors":      headerReadme,
+	"donate link":       headerReadme,
+	"stable tag":        headerReadme,
+	"tags":              headerTags,
+	"requires at least": headerRequires,
+	"requires":          headerRequires,
+	"tested up to":      headerTested,
+	"tested":            headerTested,
+	"requires php":      headerRequiresPHP,
+	"license":           headerLicense,
+	"license uri":       headerForeign,
 
-type ReadmeParser struct {
-	Name            string
-	MetaDescription string
-	Contributors    []string
-	Tags            []string
-	Requires        string
-	Tested          string
-	RequiresPHP     string
-	StableTag       string
-	License         string
-	LicenseURI      string
-	DonateLink      string
-
-	Sections      map[string]string
-	Screenshots   map[int]string
-	FAQ           map[string]string
-	UpgradeNotice map[string]string
+	"short description": headerDescription,
+	"description":       headerDescription,
+	"theme name":        headerForeign,
+	"author":            headerForeign,
+	"author uri":        headerForeign,
 }
 
-func NewReadmeParser() *ReadmeParser {
-	return &ReadmeParser{
-		Sections:      make(map[string]string),
-		Screenshots:   make(map[int]string),
-		FAQ:           make(map[string]string),
-		UpgradeNotice: make(map[string]string),
+// ParseReadme parses the contents of a readme.txt.
+//
+// It accepts what the WordPress.org parser accepts and additionally recovers from
+// mistakes that published readmes contain: text above the title, headers below
+// the description, wrapped tags and legacy encodings. It never fails; input that
+// is not a readme yields an empty result or a lone description.
+func ParseReadme(content []byte) *Readme {
+	r := new(Readme)
+	lead, lines := cutTitle(splitLines(decodeText(content)))
+	lines = r.parseHeaders(lines)
+
+	intro, body := splitIntro(lines)
+	intro = r.parseLateHeaders(intro)
+	if len(lead) > 0 {
+		// The blank line stays even if nothing follows it: text above the title is
+		// often a copyright notice, which has to remain in the body.
+		intro = slices.Concat(lead, []string{""}, intro)
 	}
+	r.Sections = splitSections(body)
+	r.placeIntro(intro)
+	r.ShortDescription = cmp.Or(r.ShortDescription, r.description)
+	return r
 }
 
-// Parse reads and parses the readme.txt content.
-func (p *ReadmeParser) Parse(content string) {
-	normalizedContent := strings.ReplaceAll(content, "\r\n", "\n")
-	normalizedContent = strings.ReplaceAll(normalizedContent, "\r", "\n")
-	lines := strings.Split(normalizedContent, "\n")
+// HasHeaders reports whether the readme carried a header that only WordPress.org
+// readmes have, which tells a plugin readme apart from an ordinary README.
+func (r *Readme) HasHeaders() bool {
+	return r.hasHeaders
+}
 
-	lines = p.stripBOM(lines)
+// cutTitle removes the title line. Text above the title is returned as lead.
+func cutTitle(lines []string) (lead, rest []string) {
+	lead, title, rest := splitTitle(lines)
+	if strings.EqualFold(title, "plugin name") {
+		// The template title was left in place, often with the real name below.
+		var more []string
+		more, _, rest = splitTitle(rest)
+		lead = slices.Concat(lead, more)
+	}
+	return lead, rest
+}
 
-	lineIndex := 0
+func splitTitle(lines []string) (lead []string, title string, rest []string) {
+	lines = skipDecoration(lines)
+	at := findTitle(lines)
+	if at < 0 {
+		return nil, "", lines
+	}
+	return trimBlank(lines[:at]), strings.Trim(lines[at], "#= \t"), skipDecoration(lines[at+1:])
+}
 
-	// Parse plugin name from === Plugin Name === OR # Plugin Name
-	lineIndex = p.skipEmptyLines(lines, lineIndex)
-	if lineIndex < len(lines) {
-		trimmedLine := strings.TrimSpace(lines[lineIndex])
-
-		// Check Classic (===)
-		if strings.HasPrefix(trimmedLine, "===") && strings.HasSuffix(trimmedLine, "===") && len(trimmedLine) > 6 {
-			p.Name = p.parsePluginName(trimmedLine, "===")
-			lineIndex++
-		} else if strings.HasPrefix(trimmedLine, "# ") {
-			p.Name = p.parsePluginName(trimmedLine, "#")
-			lineIndex++
+// findTitle returns the index of the title line or -1. The title is the first
+// "== heading ==" if a header follows it, else the first line if it is marked up
+// as a heading or followed by a header.
+func findTitle(lines []string) int {
+	if len(lines) == 0 {
+		return -1
+	}
+	for i, line := range lines {
+		if key, _ := parseHeader(line); key > headerUnknown {
+			break
+		}
+		if isSectionStart(line) {
+			if strings.HasPrefix(line, "==") && startsWithHeader(lines[i+1:]) {
+				return i
+			}
+			break
 		}
 	}
 
-	lineIndex = p.parseHeaders(lines, lineIndex)
-	lineIndex = p.parseMetaDescription(lines, lineIndex)
-	p.parseSections(lines, lineIndex)
-	p.processSpecialSections()
-}
-
-func (*ReadmeParser) stripBOM(lines []string) []string {
-	if len(lines) > 0 && strings.HasPrefix(lines[0], "\xEF\xBB\xBF") {
-		lines[0] = strings.TrimPrefix(lines[0], "\xEF\xBB\xBF")
-	}
-	return lines
-}
-
-// parsePluginName extracts the plugin name stripping markers.
-func (*ReadmeParser) parsePluginName(line, marker string) string {
-	name := strings.TrimPrefix(line, marker)
-	name = strings.TrimSuffix(name, marker)
-	return strings.TrimSpace(name)
-}
-
-func (*ReadmeParser) skipEmptyLines(lines []string, start int) int {
-	for i := start; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) != "" {
-			return i
+	title := strings.TrimSpace(lines[0])
+	key, _ := parseHeader(title)
+	switch {
+	case key > headerUnknown:
+		return -1
+	case title[0] == '=', title[0] == '#':
+		if sectionKind(title) == SectionOther {
+			return 0
 		}
+	case len(lines) > 1 && isRuleOf(strings.TrimSpace(lines[1]), "=-"), startsWithHeader(lines[1:]):
+		return 0
 	}
-	return len(lines)
+	return -1
 }
 
-func parseCommaSeparatedList(value string) []string {
-	items := strings.Split(value, ",")
-	var result []string
-	for _, item := range items {
-		trimmedItem := strings.TrimSpace(item)
-		if trimmedItem != "" {
-			result = append(result, trimmedItem)
-		}
+func startsWithHeader(lines []string) bool {
+	lines = skipDecoration(lines)
+	if len(lines) == 0 {
+		return false
 	}
-	return result
+	key, _ := parseHeader(lines[0])
+	return key > headerUnknown
 }
 
-func (p *ReadmeParser) applyHeaderValue(canonicalKey, value string) {
-	switch canonicalKey {
-	case "contributors":
-		p.Contributors = parseCommaSeparatedList(value)
-	case "tags":
-		p.Tags = parseCommaSeparatedList(value)
-	case "requires":
-		p.Requires = parsePlatformVersion(value)
-	case "tested":
-		p.Tested = parsePlatformVersion(value)
-	case "requires_php":
-		p.RequiresPHP = parsePlatformVersion(value)
-	case "stable_tag":
-		p.StableTag = value
-	case "license":
-		p.License = value
-	case "license_uri":
-		p.LicenseURI = value
-	case "donate_link":
-		p.DonateLink = value
+// skipDecoration drops leading blank lines and lines drawn from rule characters.
+func skipDecoration(lines []string) []string {
+	at := slices.IndexFunc(lines, func(line string) bool { return line != "" && !isRule(line) })
+	if at < 0 {
+		return nil
 	}
+	return lines[at:]
 }
 
-func (p *ReadmeParser) parseHeaders(lines []string, start int) int {
-	// Map of accepted header strings (lowercase) to a canonical key.
-	validHeaders := map[string]string{
-		"tested up to":      "tested",
-		"tested":            "tested",
-		"requires at least": "requires",
-		"requires":          "requires",
-		"requires php":      "requires_php",
-		"tags":              "tags",
-		"contributors":      "contributors",
-		"donate link":       "donate_link",
-		"stable tag":        "stable_tag",
-		"license":           "license",
-		"license uri":       "license_uri",
-	}
+// isRule reports whether line is drawn from rule characters.
+func isRule(line string) bool {
+	return isRuleOf(strings.TrimSpace(line), "=-*_~# ")
+}
 
-	i := start
-	for i < len(lines) {
-		lineContent := lines[i]
-		trimmedLine := strings.TrimSpace(lineContent)
-
-		if trimmedLine == "" {
-			i++
+// parseHeaders consumes the "Key: value" block at the start of lines and returns
+// what follows it.
+//
+// As on WordPress.org, every "Key: value" line up to the first blank line belongs
+// to the block, and only known headers do after one. Without any known header the
+// lines are text, such as "Instructions:" above a list.
+func (r *Readme) parseHeaders(lines []string) []string {
+	known, afterBlank := false, false
+	i := 0
+	for ; i < len(lines); i++ {
+		if lines[i] == "" {
+			afterBlank = true
 			continue
 		}
-
-		// Headers end when a section starts.
-		// Classic: starts with "=="
-		// Markdown: starts with "##"
-		if strings.HasPrefix(trimmedLine, "==") || strings.HasPrefix(trimmedLine, "##") {
+		key, value := parseHeader(lines[i])
+		if key == headerNone || key == headerUnknown && afterBlank {
 			break
 		}
-
-		if strings.Contains(lineContent, ":") {
-			parts := strings.SplitN(lineContent, ":", 2)
-			// Ensure key part is not empty after trimming
-			if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" {
-				key := strings.ToLower(strings.TrimSpace(parts[0]))
-				value := strings.TrimSpace(parts[1])
-
-				if canonicalKey, ok := validHeaders[key]; ok {
-					p.applyHeaderValue(canonicalKey, value)
-				}
-			} else {
-				// Malformed header (e.g., "Key:" with no value, or ": value"), end of headers.
-				break
-			}
-		} else {
-			// Line does not contain ':' and is not empty, so it's not a header.
-			break
+		if key == headerTags {
+			end := listEnd(lines, i)
+			value += strings.Join(lines[i+1:end+1], "")
+			i = end
 		}
+		r.setHeader(key, value)
+		known, afterBlank = known || key != headerUnknown, false
+	}
+	if !known {
+		return lines
+	}
+	return lines[i:]
+}
+
+// listEnd returns the index of the last line of the list that starts at lines[i].
+// A list is wrapped as long as its lines end with a comma.
+func listEnd(lines []string, i int) int {
+	for strings.HasSuffix(lines[i], ",") && i+1 < len(lines) && lines[i+1] != "" &&
+		!strings.Contains(lines[i+1], ":") && !isSectionStart(lines[i+1]) {
 		i++
 	}
 	return i
 }
 
-func (p *ReadmeParser) parseMetaDescription(lines []string, start int) int {
-	i := p.skipEmptyLines(lines, start)
-
-	if i < len(lines) {
-		line := strings.TrimSpace(lines[i])
-		if !strings.HasPrefix(line, "==") && !strings.HasPrefix(line, "##") {
-			p.MetaDescription = line
-			i++
-		}
-	}
-	return i
-}
-
-func (p *ReadmeParser) parseSections(lines []string, start int) {
-	var currentSectionKey string
-	var currentContent strings.Builder
-
-	saveSection := func() {
-		if currentSectionKey != "" {
-			// Trim only leading/trailing newlines from the collected content block.
-			content := strings.Trim(currentContent.String(), "\n")
-			p.Sections[currentSectionKey] = content
-			currentContent.Reset()
-		}
-	}
-
-	for i := start; i < len(lines); i++ {
-		line := lines[i]
-		trimmedLine := strings.TrimSpace(line)
-
-		isClassicSection := strings.HasPrefix(trimmedLine, "==") && strings.HasSuffix(trimmedLine, "==") &&
-			!strings.HasPrefix(trimmedLine, "===") && len(trimmedLine) >= 4
-
-		isMarkdownSection := strings.HasPrefix(trimmedLine, "##")
-
-		if isClassicSection || isMarkdownSection {
-			saveSection()
-			var sectionTitle string
-
-			if isClassicSection {
-				sectionTitle = strings.TrimSpace(trimmedLine[2 : len(trimmedLine)-2])
-			} else {
-				sectionTitle = strings.TrimPrefix(trimmedLine, "##")
-				sectionTitle = strings.TrimSuffix(sectionTitle, "##")
-				sectionTitle = strings.TrimSpace(sectionTitle)
-			}
-
-			currentSectionKey = strings.ToLower(strings.ReplaceAll(sectionTitle, " ", "_"))
-		} else if currentSectionKey != "" {
-			currentContent.WriteString(line)
-			currentContent.WriteString("\n")
-		}
-	}
-	saveSection()
-}
-
-// getSectionContent retrieves section content, checking primary and alternative keys.
-func (p *ReadmeParser) getSectionContent(primaryKey string, alternateKeys ...string) (content, keyUsed string, found bool) {
-	if c, ok := p.Sections[primaryKey]; ok {
-		return c, primaryKey, true
-	}
-	for _, altKey := range alternateKeys {
-		if c, ok := p.Sections[altKey]; ok {
-			return c, altKey, true
-		}
-	}
-	return "", "", false
-}
-
-func (p *ReadmeParser) processSpecialSections() {
-	if faqContent, _, ok := p.getSectionContent(sectionFrequentlyAskedQuestions, sectionFAQ); ok && faqContent != "" {
-		p.FAQ = p.parseBlockStyleItems(faqContent)
-	}
-
-	if screenshotsContent, _, ok := p.getSectionContent(sectionScreenshots, sectionScreenshot); ok && screenshotsContent != "" {
-		p.parseScreenshots(screenshotsContent)
-	}
-
-	if upgradeContent, _, ok := p.getSectionContent(sectionUpgradeNotice); ok && upgradeContent != "" {
-		p.UpgradeNotice = p.parseBlockStyleItems(upgradeContent)
-	}
-}
-
-// parseBlockStyleItems parses sections like FAQ or UpgradeNotice.
-// Handles Classic "= Item Title =" and Markdown "### Item Title".
-func (*ReadmeParser) parseBlockStyleItems(content string) map[string]string {
-	itemsMap := make(map[string]string)
-	lines := strings.Split(content, "\n")
-	var currentItemTitle string
-	var currentItemContent strings.Builder
-
-	saveItem := func() {
-		if currentItemTitle != "" {
-			itemsMap[currentItemTitle] = strings.Trim(currentItemContent.String(), "\n")
-			currentItemContent.Reset()
-		}
-	}
-
-	for _, line := range lines {
-		trimmedLine := strings.TrimSpace(line)
-
-		isClassicItem := strings.HasPrefix(trimmedLine, "=") && strings.HasSuffix(trimmedLine, "=") &&
-			!strings.HasPrefix(trimmedLine, "==") && len(trimmedLine) >= 3
-
-		isMarkdownItem := strings.HasPrefix(trimmedLine, "###")
-
-		if isClassicItem || isMarkdownItem {
-			saveItem()
-			if isClassicItem {
-				currentItemTitle = strings.TrimSpace(trimmedLine[1 : len(trimmedLine)-1])
-			} else {
-				currentItemTitle = strings.TrimPrefix(trimmedLine, "###")
-				currentItemTitle = strings.TrimSuffix(currentItemTitle, "###")
-				currentItemTitle = strings.TrimSpace(currentItemTitle)
-			}
-		} else if currentItemTitle != "" { // Only append if we have an active item title
-			currentItemContent.WriteString(line)
-			currentItemContent.WriteString("\n")
-		}
-	}
-	saveItem()
-	return itemsMap
-}
-
-func (p *ReadmeParser) parseScreenshots(content string) {
-	lines := strings.SplitSeq(content, "\n")
-	for line := range lines {
-		trimmedLine := strings.TrimSpace(line)
-		if trimmedLine == "" {
-			continue
-		}
-		if matches := screenshotLineRegex.FindStringSubmatch(trimmedLine); len(matches) == 3 {
-			num, err := strconv.Atoi(matches[1])
-			if err == nil && num > 0 {
-				p.Screenshots[num] = strings.TrimSpace(matches[2])
-			}
-		}
-	}
-}
-
-func (*ReadmeParser) convertSubsections(content string) string {
-	lines := strings.Split(content, "\n")
-	var result strings.Builder
+// parseLateHeaders extracts the header block from the text before the first
+// section, for authors who put the description above the headers. The block has
+// to start with a header that only readmes have, because themes list the
+// licenses of bundled libraries in a similar format.
+func (r *Readme) parseLateHeaders(lines []string) []string {
 	for i, line := range lines {
-		trimmedLine := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmedLine, "=") && strings.HasSuffix(trimmedLine, "=") &&
-			!strings.HasPrefix(trimmedLine, "==") && len(trimmedLine) >= 3 {
-			subsectionTitle := strings.TrimSpace(trimmedLine[1 : len(trimmedLine)-1])
-			result.WriteString("### ")
-			result.WriteString(subsectionTitle)
-		} else {
-			result.WriteString(line)
+		key, value := parseHeader(line)
+		if (key == headerRequires || key == headerTested) && parsePlatformVersion(wpVersionRe, value) == "" {
+			continue // a sentence that starts with "Requires:" or "Tested:"
 		}
-		if i < len(lines)-1 {
-			result.WriteString("\n")
+		if key >= headerReadme {
+			return trimBlank(slices.Concat(lines[:i], r.parseHeaders(lines[i:])))
 		}
 	}
-	return result.String()
+	return lines
 }
 
-type sectionToMarkdownConfig struct {
-	markdownTitle string
-	primaryKey    string
-	alternateKeys []string
-	render        func(parser *ReadmeParser, rawSectionContent string, md *strings.Builder) (handled bool)
+// parseHeader splits a "Key: value" line. As on WordPress.org, the key may be
+// decorated with Markdown emphasis or a list marker.
+func parseHeader(line string) (key headerKey, value string) {
+	line = strings.TrimSpace(line)
+	if line == "" || line[0] == '=' || line[0] == '#' {
+		return headerNone, ""
+	}
+	name, value, ok := strings.Cut(line, ":")
+	if !ok || strings.HasPrefix(value, "//") { // a sentence with a URL
+		return headerNone, ""
+	}
+	name = strings.ToLower(strings.Trim(name, " \t*-"))
+	return max(headerUnknown, readmeHeaders[name]), strings.Trim(value, " \t*")
 }
 
-func renderFAQMarkdown(parser *ReadmeParser, _ string, md *strings.Builder) bool {
-	if len(parser.FAQ) > 0 {
-		questions := make([]string, 0, len(parser.FAQ))
-		for q := range parser.FAQ {
-			questions = append(questions, q)
+// setHeader stores the first usable value of a header.
+func (r *Readme) setHeader(key headerKey, value string) {
+	r.hasHeaders = r.hasHeaders || key >= headerReadme
+	switch key {
+	case headerTags:
+		if r.Tags == nil {
+			r.Tags = parseList(value)
 		}
-		// Sort carefully to keep things somewhat stable
-		sort.Strings(questions)
-		for _, question := range questions {
-			md.WriteString("### ")
-			md.WriteString(question)
-			md.WriteString("\n\n")
-			md.WriteString(parser.FAQ[question])
-			md.WriteString("\n\n")
-		}
-		return true
+	case headerRequires:
+		r.Requires = cmp.Or(r.Requires, parsePlatformVersion(wpVersionRe, value))
+	case headerTested:
+		r.Tested = cmp.Or(r.Tested, parsePlatformVersion(wpVersionRe, value))
+	case headerRequiresPHP:
+		r.RequiresPHP = cmp.Or(r.RequiresPHP, parsePlatformVersion(phpVersionRe, value))
+	case headerLicense:
+		r.License = cmp.Or(r.License, licenseName(value))
+	case headerDescription:
+		r.description = cmp.Or(r.description, plainText(value))
+	case headerNone, headerUnknown, headerForeign, headerReadme:
 	}
-	return false
 }
 
-func renderScreenshotsMarkdown(parser *ReadmeParser, _ string, md *strings.Builder) bool {
-	if len(parser.Screenshots) > 0 {
-		keys := make([]int, 0, len(parser.Screenshots))
-		for k := range parser.Screenshots {
-			keys = append(keys, k)
-		}
-		sort.Ints(keys)
-
-		for _, k := range keys {
-			title := parser.Screenshots[k]
-			safeAltTitle := strings.ReplaceAll(title, "\"", "&quot;")
-
-			md.WriteString("### ")
-			md.WriteString(title)
-			md.WriteString("\n")
-			fmt.Fprintf(md, `<img id="screenshot-%d" src="/screenshot-%d.png" alt="%s" />`+"\n\n", k, k, safeAltTitle)
-		}
-		return true
+// splitIntro separates the text before the first section from the sections.
+func splitIntro(lines []string) (intro, body []string) {
+	at := slices.IndexFunc(lines, isSectionStart)
+	if at < 0 {
+		return trimBlank(lines), nil
 	}
-	return false
+	return trimBlank(lines[:at]), lines[at:]
 }
 
-func renderUpgradeNoticeMarkdown(parser *ReadmeParser, _ string, md *strings.Builder) bool {
-	if len(parser.UpgradeNotice) > 0 {
-		versions := make([]string, 0, len(parser.UpgradeNotice))
-		for v := range parser.UpgradeNotice {
-			versions = append(versions, v)
+// placeIntro derives the short description from the text before the first
+// section. Text beyond a short description belongs to the Description section,
+// as does the short description itself when there is no such section.
+func (r *Readme) placeIntro(intro []string) {
+	// complete is set when the short description covers the whole intro.
+	complete := false
+	for start := 0; start < len(intro) && r.ShortDescription == ""; {
+		end := start
+		for end < len(intro) && intro[end] != "" && !isRule(intro[end]) {
+			end++
 		}
-		sort.Strings(versions)
-		for _, version := range versions {
-			md.WriteString("### ")
-			md.WriteString(version)
-			md.WriteString("\n\n")
-			md.WriteString(parser.UpgradeNotice[version])
-			md.WriteString("\n\n")
+		if text := proseText(intro[start:end]); text != "" {
+			r.ShortDescription = text
+			complete = start == 0 && end == len(intro) && len(text) <= maxShortDescription
 		}
-		return true
+		start = end + 1
 	}
-	return false
+
+	if len(intro) == 0 {
+		return
+	}
+	at := slices.IndexFunc(r.Sections, func(s Section) bool {
+		return s.Kind == SectionDescription && len(s.lines) > 0
+	})
+	if at < 0 {
+		description := Section{Kind: SectionDescription, Title: sectionTitles[SectionDescription], lines: intro}
+		r.Sections = slices.Insert(r.Sections, 0, description)
+		return
+	}
+	r.intro = intro
+	if !complete {
+		r.KeepIntro()
+	}
 }
 
-func (p *ReadmeParser) ToMarkdown() string {
-	var md strings.Builder
-
-	standardSectionConfigs := []sectionToMarkdownConfig{
-		{markdownTitle: "## Description", primaryKey: sectionDescription},
-		{markdownTitle: "## Installation", primaryKey: sectionInstallation},
-		{markdownTitle: "## Frequently Asked Questions", primaryKey: sectionFrequentlyAskedQuestions, alternateKeys: []string{sectionFAQ}, render: renderFAQMarkdown},
-		{markdownTitle: "## Screenshots", primaryKey: sectionScreenshots, alternateKeys: []string{sectionScreenshot}, render: renderScreenshotsMarkdown},
-		{markdownTitle: "## Changelog", primaryKey: sectionChangelog, alternateKeys: []string{sectionChangeLog}},
-		{markdownTitle: "## Upgrade Notice", primaryKey: sectionUpgradeNotice, render: renderUpgradeNoticeMarkdown},
+// KeepIntro puts the short description into the body. It is for callers that do
+// not publish ShortDescription, so that its text is not lost.
+func (r *Readme) KeepIntro() {
+	at := slices.IndexFunc(r.Sections, func(s Section) bool {
+		return s.Kind == SectionDescription && len(s.lines) > 0
+	})
+	if len(r.intro) == 0 || at < 0 {
+		return
 	}
-
-	renderedSectionKeys := make(map[string]bool)
-
-	for _, config := range standardSectionConfigs {
-		content, keyUsed, found := p.getSectionContent(config.primaryKey, config.alternateKeys...)
-
-		if !found {
-			continue
-		}
-		renderedSectionKeys[keyUsed] = true
-		if content == "" {
-			continue
-		}
-
-		md.WriteString(config.markdownTitle)
-		md.WriteString("\n\n")
-
-		handledByCustomRender := false
-		if config.render != nil {
-			handledByCustomRender = config.render(p, content, &md)
-		}
-		if !handledByCustomRender {
-			md.WriteString(p.convertSubsections(content))
-			md.WriteString("\n\n")
-		}
-	}
-
-	// Process "Other sections"
-	otherSectionKeys := make([]string, 0, len(p.Sections))
-	for key := range p.Sections {
-		if !renderedSectionKeys[key] {
-			otherSectionKeys = append(otherSectionKeys, key)
-		}
-	}
-	sort.Strings(otherSectionKeys)
-
-	titleCaser := cases.Title(language.English)
-	for _, sectionKey := range otherSectionKeys {
-		content := p.Sections[sectionKey]
-		if content == "" {
-			continue
-		}
-		title := titleCaser.String(strings.ReplaceAll(sectionKey, "_", " "))
-		md.WriteString("## ")
-		md.WriteString(title)
-		md.WriteString("\n\n")
-		md.WriteString(p.convertSubsections(content))
-		md.WriteString("\n\n")
-	}
-
-	return strings.TrimSpace(md.String())
+	s := &r.Sections[at]
+	s.lines = slices.Concat(r.intro, []string{""}, s.lines)
+	r.intro = nil
 }
 
-func (p *ReadmeParser) GetMetadata() map[string]any {
-	return map[string]any{
-		"name":             p.Name,
-		"meta_description": p.MetaDescription,
-		"contributors":     p.Contributors,
-		"tags":             p.Tags,
-		"requires":         p.Requires,
-		"tested":           p.Tested,
-		"requires_php":     p.RequiresPHP,
-		"stable_tag":       p.StableTag,
-		"license":          p.License,
-		"license_uri":      p.LicenseURI,
-		"donate_link":      p.DonateLink,
+// proseText joins the lines of a paragraph. It returns "" for one that cannot
+// serve as a description: a heading, a list, a label, a bare link or several
+// headers.
+func proseText(lines []string) string {
+	headers := 0
+	for _, line := range lines {
+		if key, _ := parseHeader(line); key != headerNone {
+			headers++
+		}
 	}
+	text := plainText(strings.Join(lines, " "))
+	switch {
+	case headers > 1,
+		text == "",
+		strings.IndexByte("=#*-", text[0]) >= 0,
+		strings.HasSuffix(text, ":"),
+		strings.HasPrefix(text, "http") && !strings.Contains(text, " "):
+		return ""
+	}
+	return text
 }

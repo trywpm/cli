@@ -196,6 +196,32 @@ func TestIsSafeString(t *testing.T) {
 	}
 }
 
+func TestIsValidHomepage(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{"valid", "https://example.com/plugin", false},
+		{"unicode path", "https://example.com/プラグイン", false},
+		{"other scheme", "ftp://example.com/plugin", true},
+		{"bidi override", "https://example.com/" + withRune(0x202E), true},
+		{"zero width space", "https://example.com/" + withRune(0x200B), true},
+		{"zero width joiner", "https://example.com/" + withRune(0x200D), true},
+		{"hangul filler", "https://example.com/" + withRune(0x3164), true},
+		{"c1 control", "https://example.com/" + withRune(0x85), true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := IsValidHomepage(tc.input)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("IsValidHomepage(%q) error = %v, wantErr %v", tc.input, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestIsValidAuthor(t *testing.T) {
 	tests := []struct {
 		name    string

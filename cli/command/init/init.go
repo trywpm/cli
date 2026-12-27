@@ -1,12 +1,15 @@
 package init
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -17,7 +20,9 @@ import (
 
 	"go.wpm.so/cli/cli/command"
 	"go.wpm.so/cli/cli/command/completion"
+	"go.wpm.so/cli/pkg/api"
 	"go.wpm.so/cli/pkg/output"
+	"go.wpm.so/cli/pkg/pm/registry"
 	"go.wpm.so/cli/pkg/pm/wpmjson"
 	"go.wpm.so/cli/pkg/pm/wpmjson/types"
 	"go.wpm.so/cli/pkg/pm/wpmjson/validator"
@@ -31,7 +36,14 @@ const (
 	defaultLicense = "GPL-2.0-or-later"
 )
 
-var findLetters = regexp.MustCompile(`\b[a-zA-Z]{2,}\b`)
+const (
+	// maxReadmeSize is the part of a readme that is read. The largest of 5,400
+	// published ones has 192 KiB, and publish cuts readme.md at 100 KiB.
+	maxReadmeSize = 512 * 1024
+
+	// maxDescription is the longest description wpm.json allows, in bytes.
+	maxDescription = 512
+)
 
 type initOptions struct {
 	yes         bool
@@ -42,25 +54,13 @@ type initOptions struct {
 	packageType string
 }
 
-type prompt struct {
-	Msg      string
-	Default  string
-	Validate func(string) error
-}
-
-type promptField struct {
-	Key    string
-	Prompt prompt
-}
-
+// existingProjectFiles holds the paths of the files found, "" for missing ones.
 type existingProjectFiles struct {
 	readmeTxt string
 	readmeMd  string
 	wpmJson   string
+	skipped   []string // names of files init would read if they were regular files
 }
-
-// latestVersionResolver returns the latest published version of a package.
-type latestVersionResolver func(ctx context.Context, name string) (string, bool)
 
 func NewInitCommand(wpmCli command.Cli) *cobra.Command {
 	var opts initOptions
@@ -100,32 +100,29 @@ func runNewInit(ctx context.Context, wpmCli command.Cli, opts *initOptions) erro
 	wpmConfigFilePath := filepath.Join(cwd, wpmjson.ConfigFile)
 	if _, err := os.Stat(wpmConfigFilePath); err == nil {
 		return fmt.Errorf("%s already exists in %s", wpmjson.ConfigFile, cwd)
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("failed to check for existing %s: %w", wpmjson.ConfigFile, err)
 	}
 
-	wpmCfg := wpmjson.New()
-	defaultName := filepath.Base(cwd)
+	opts.name = cmp.Or(opts.name, filepath.Base(cwd))
+	opts.version = cmp.Or(opts.version, defaultVersion)
+	opts.license = cmp.Or(opts.license, defaultLicense)
 
-	if !wpmCli.Out().IsTerminal() {
-		opts.yes = true
-	}
-
-	if opts.yes {
-		if err := setDefaults(opts, defaultName); err != nil {
-			return err
-		}
-
-		if err := validateOptions(opts, true); err != nil {
-			return err
-		}
-
-		setConfigFromOptions(wpmCfg, opts)
+	if opts.yes || !wpmCli.Out().IsTerminal() {
+		err = validateOptions(opts)
 	} else {
-		if err := promptForConfig(ctx, wpmCli, wpmCfg, defaultName); err != nil {
-			return err
-		}
+		opts.packageType = cmp.Or(opts.packageType, defaultType)
+		err = promptForOptions(ctx, wpmCli, opts)
 	}
+	if err != nil {
+		return err
+	}
+
+	wpmCfg := wpmjson.New()
+	wpmCfg.Name = opts.name
+	wpmCfg.Version = opts.version
+	wpmCfg.License = opts.license
+	wpmCfg.Type = types.PackageType(opts.packageType)
 
 	if err := wpmCfg.Write(cwd); err != nil {
 		return fmt.Errorf("failed to write wpm.json: %w", err)
@@ -136,80 +133,59 @@ func runNewInit(ctx context.Context, wpmCli command.Cli, opts *initOptions) erro
 	return nil
 }
 
-// extractPackageHeaders inspects the working directory for the package's main
-// file (style.css for themes, main plugin .php for plugins) and returns the
-// parsed headers plus the version string it found. Returns (nil, "", nil) when
-// the main file is missing but --version was supplied.
-func extractPackageHeaders(wpmCli command.Cli, cwd string, opts *initOptions) (mainFileHeaders any, extractedVersion string, err error) {
+// readMainFile reads the headers of the package's main file: style.css for
+// themes, the main plugin file for plugins. If there is none, --version has to
+// supply the one value init cannot do without.
+func readMainFile(wpmCli command.Cli, cwd string, opts *initOptions) (packageMeta, error) {
+	var meta packageMeta
+	var err error
 	switch opts.packageType {
-	case "theme":
-		mainFilePath := filepath.Join(cwd, "style.css")
-		if _, err := os.Stat(mainFilePath); err != nil {
-			if os.IsNotExist(err) && opts.version == "" {
-				return nil, "", fmt.Errorf("style.css not found in %s", cwd)
-			}
-			if !os.IsNotExist(err) {
-				return nil, "", fmt.Errorf("failed to stat style.css: %w", err)
-			}
-			return nil, "", nil
+	case string(types.TypeTheme):
+		meta, err = readStylesheet(cwd)
+	case string(types.TypePlugin):
+		var path string
+		if path, meta, err = findMainPluginFile(cwd, opts.name); err == nil {
+			_, _ = fmt.Fprintf(wpmCli.Out(), "main plugin file found: %s\n", path)
 		}
-		headers, hErr := parser.GetThemeHeaders(mainFilePath)
-		if hErr != nil {
-			if opts.version == "" {
-				return nil, "", fmt.Errorf("failed to parse theme headers from style.css: %w", hErr)
-			}
-			return nil, "", nil
-		}
-		return headers, headers.Version, nil
-
-	case "plugin":
-		dirEntries, dErr := os.ReadDir(cwd)
-		if dErr != nil {
-			return nil, "", fmt.Errorf("failed to read current directory for plugin files: %w", dErr)
-		}
-
-		foundPath, headers, fErr := findMainPluginFile(cwd, dirEntries)
-		if fErr != nil {
-			if opts.version == "" {
-				return nil, "", fmt.Errorf("failed to identify main plugin file: %w", fErr)
-			}
-			return nil, "", nil
-		}
-		_, _ = fmt.Fprintf(wpmCli.Out(), "main plugin file found: %s\n", foundPath)
-		return headers, headers.Version, nil
-
 	default:
-		return nil, "", fmt.Errorf("unsupported package type for existing project init: %s", opts.packageType)
+		return meta, fmt.Errorf("unsupported package type for existing project init: %s", opts.packageType)
 	}
+	if opts.version != "" {
+		return meta, nil
+	}
+	return meta, err
 }
 
-// resolveConfigVersion fills wpmCfg.Version from --version or the extracted
-// header and warns on mismatch.
-func resolveConfigVersion(wpmCli command.Cli, wpmCfg *wpmjson.Config, opts *initOptions, extractedVersion string) error {
-	switch {
-	case opts.version != "":
-		wpmCfg.Version = opts.version
-		if extractedVersion != "" && extractedVersion != opts.version {
-			wpmCli.Output().PrettyErrorln(output.Text{
-				Plain: fmt.Sprintf("warn: provided version (%s) differs from version in parsed headers (%s)", opts.version, extractedVersion),
-				Fancy: fmt.Sprintf(
-					"%s provided version (%s) differs from version in parsed headers (%s)",
-					aec.YellowF.Apply("warn:"),
-					aec.LightBlueF.Apply(opts.version), aec.LightBlueF.Apply(extractedVersion),
-				),
-			})
+// resolveVersion picks --version, which has to be strict semver, or else the
+// version of the main file normalized to strict semver. It warns if both are
+// given and differ.
+func resolveVersion(wpmCli command.Cli, flag, header string) (string, error) {
+	if flag != "" {
+		if err := validator.IsValidVersion(flag); err != nil {
+			return "", fmt.Errorf("version %w", err)
 		}
-		return nil
-	case extractedVersion == "":
-		return errors.New("unable to determine version; please specify it with --version")
+		if header != "" && flag != header {
+			warn(wpmCli, "provided version (%s) differs from version in parsed headers (%s)", flag, header)
+		}
+		return flag, nil
 	}
-
-	v, err := version.Normalize(extractedVersion)
+	if header == "" {
+		return "", errors.New("unable to determine version; please specify it with --version")
+	}
+	v, err := version.Normalize(header)
 	if err != nil {
-		return errors.New("invalid version format: " + err.Error())
+		return "", fmt.Errorf("invalid version format: %w", err)
 	}
-	wpmCfg.Version = v
-	return nil
+	return v, nil
+}
+
+// warn prints a line to stderr.
+func warn(wpmCli command.Cli, format string, args ...any) {
+	message := fmt.Sprintf(format, args...)
+	wpmCli.Output().PrettyErrorln(output.Text{
+		Plain: "warn: " + message,
+		Fancy: aec.YellowF.Apply("warn:") + " " + message,
+	})
 }
 
 func runExistingInit(ctx context.Context, wpmCli command.Cli, opts *initOptions) error {
@@ -227,40 +203,34 @@ func runExistingInit(ctx context.Context, wpmCli command.Cli, opts *initOptions)
 		_, _ = fmt.Fprintf(wpmCli.Out(), "%s already exists at %s, skipping init.\n", wpmjson.ConfigFile, baseFiles.wpmJson)
 		return nil
 	}
+	for _, name := range baseFiles.skipped {
+		warn(wpmCli, "%s is ignored because it is not a regular file", name)
+	}
 
+	opts.name = cmp.Or(opts.name, filepath.Base(cwd))
 	if opts.packageType == "" {
 		opts.packageType = detectPackageType(cwd)
 		_, _ = fmt.Fprintf(wpmCli.Out(), "using package type: %s\n", opts.packageType)
 	}
 
-	// Parse readme.txt if it exists
-	readmeParser := &parser.ReadmeParser{}
-	if baseFiles.readmeTxt != "" {
-		readmeTxtContent, err := os.ReadFile(baseFiles.readmeTxt)
-		if err != nil {
-			return fmt.Errorf("failed to read readme.txt: %w", err)
-		}
-		readmeParser = parser.NewReadmeParser()
-		readmeParser.Parse(string(readmeTxtContent))
-	}
-
-	mainFileHeaders, extractedVersion, err := extractPackageHeaders(wpmCli, cwd, opts)
+	readme, err := parseReadme(baseFiles)
 	if err != nil {
 		return err
 	}
 
-	resolveLatest, err := newRegistryResolver(wpmCli)
+	meta, err := readMainFile(wpmCli, cwd, opts)
 	if err != nil {
 		return err
 	}
 
-	if opts.name == "" {
-		opts.name = filepath.Base(cwd)
+	wpmCfg := buildWpmConfig(opts, meta, readme)
+	if wpmCfg.Description != readme.ShortDescription {
+		readme.KeepIntro() // or this text would be in neither file
 	}
-
-	wpmCfg := buildWpmConfig(ctx, *opts, opts.packageType, mainFileHeaders, readmeParser.GetMetadata(), resolveLatest)
-
-	if err := resolveConfigVersion(wpmCli, wpmCfg, opts, extractedVersion); err != nil {
+	if wpmCfg.Version, err = resolveVersion(wpmCli, opts.version, meta.version); err != nil {
+		return err
+	}
+	if wpmCfg.Dependencies, err = resolveDependencies(ctx, wpmCli, opts.name, meta); err != nil {
 		return err
 	}
 	if err := wpmCfg.Validate(); err != nil {
@@ -274,10 +244,9 @@ func runExistingInit(ctx context.Context, wpmCli command.Cli, opts *initOptions)
 
 	// create readme.md from readme.txt if it exists
 	if baseFiles.readmeTxt != "" && baseFiles.readmeMd == "" {
-		markdownContent := readmeParser.ToMarkdown()
 		readmeMdPath := strings.TrimSuffix(baseFiles.readmeTxt, filepath.Ext(baseFiles.readmeTxt)) + ".md"
-		if err := os.WriteFile(readmeMdPath, []byte(markdownContent), 0o644); err != nil {
-			_, _ = fmt.Fprintf(wpmCli.Err(), "failed to write %s: %v\n", readmeMdPath, err)
+		if err := os.WriteFile(readmeMdPath, readme.Markdown(), 0o644); err != nil {
+			warn(wpmCli, "failed to write %s: %v", readmeMdPath, err)
 		} else {
 			_, _ = fmt.Fprintf(wpmCli.Out(), "%s created from readme.txt\n", filepath.Base(readmeMdPath))
 		}
@@ -288,129 +257,95 @@ func runExistingInit(ctx context.Context, wpmCli command.Cli, opts *initOptions)
 	return nil
 }
 
-func setDefaults(opts *initOptions, defaultName string) error {
-	if opts.name == "" {
-		opts.name = defaultName
+// parseReadme parses readme.txt. Like WordPress.org, it falls back to a readme.md
+// for metadata, provided that file has readme headers and is not just a project
+// README. The fallback is optional, so a readme.md that cannot be read is no error.
+func parseReadme(files existingProjectFiles) (*parser.Readme, error) {
+	if files.readmeTxt != "" {
+		content, err := readReadme(files.readmeTxt)
+		if err != nil {
+			return nil, err
+		}
+		return parser.ParseReadme(content), nil
 	}
-	if opts.version == "" {
-		opts.version = defaultVersion
+	content, _ := readReadme(files.readmeMd)
+	if readme := parser.ParseReadme(content); readme.HasHeaders() {
+		return readme, nil
 	}
-	if opts.license == "" {
-		opts.license = defaultLicense
-	}
-	return nil
+	return &parser.Readme{}, nil
 }
 
-func validateOptions(opts *initOptions, omitType bool) error {
-	if err := validator.IsValidPackageName(opts.name); err != nil {
-		return fmt.Errorf("name %w", err)
+// readReadme returns the lines within the first maxReadmeSize bytes of a file. Like
+// the header functions of the parser, it only reads regular files: a link in a
+// third-party package could publish a file from outside of it, and opening a named
+// pipe blocks.
+func readReadme(path string) ([]byte, error) {
+	if info, err := os.Lstat(path); err != nil {
+		return nil, fmt.Errorf("failed to read readme: %w", err)
+	} else if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("failed to read readme: %s is not a regular file", path)
 	}
-	if err := validator.IsValidVersion(opts.version); err != nil {
-		return fmt.Errorf("version %w", err)
+	file, err := os.Open(path) //nolint:gosec // path comes from the listing of the project directory
+	if err != nil {
+		return nil, fmt.Errorf("failed to read readme: %w", err)
 	}
-	if !omitType {
-		if err := validator.IsValidPackageType(types.PackageType(opts.packageType)); err != nil {
-			return fmt.Errorf("type %w", err)
+	defer func() { _ = file.Close() }()
+
+	content, err := io.ReadAll(io.LimitReader(file, maxReadmeSize))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read readme: %w", err)
+	}
+	if len(content) == maxReadmeSize { // half a line may end in half a character
+		content = content[:bytes.LastIndexByte(content, '\n')+1]
+	}
+	return content, nil
+}
+
+// optionField is an option of the new project mode.
+type optionField struct {
+	name     string
+	prompt   string
+	value    *string
+	validate func(string) error
+}
+
+func optionFields(opts *initOptions) []optionField {
+	return []optionField{
+		{"name", "package name", &opts.name, validator.IsValidPackageName},
+		{"version", "version", &opts.version, validator.IsValidVersion},
+		{"license", "license", &opts.license, validator.IsValidLicense},
+		{"type", "type", &opts.packageType, func(value string) error {
+			return validator.IsValidPackageType(types.PackageType(value))
+		}},
+	}
+}
+
+func validateOptions(opts *initOptions) error {
+	for _, field := range optionFields(opts) {
+		if *field.value == "" {
+			continue // only the type has no default
+		}
+		if err := field.validate(*field.value); err != nil {
+			return fmt.Errorf("%s %w", field.name, err)
 		}
 	}
-	if err := validator.IsValidLicense(opts.license); err != nil {
-		return fmt.Errorf("license %w", err)
-	}
-
 	return nil
 }
 
-func setConfigFromOptions(config *wpmjson.Config, opts *initOptions) {
-	config.Name = opts.name
-	config.License = opts.license
-	config.Version = opts.version
-
-	pkgType := types.PackageType(opts.packageType)
-	if pkgType.Valid() {
-		config.Type = pkgType
-	}
-}
-
-func promptForConfig(ctx context.Context, wpmCli command.Cli, config *wpmjson.Config, defaultName string) error {
-	prompts := []promptField{
-		{
-			"name",
-			prompt{
-				"package name",
-				defaultName,
-				func(val string) error {
-					if val == "" {
-						val = defaultName
-					}
-					if err := validator.IsValidPackageName(val); err != nil {
-						return fmt.Errorf("name %w", err)
-					}
-					config.Name = val
-					return nil
-				},
-			},
-		},
-		{
-			"version",
-			prompt{
-				"version",
-				defaultVersion,
-				func(val string) error {
-					if val == "" {
-						val = defaultVersion
-					}
-					if err := validator.IsValidVersion(val); err != nil {
-						return fmt.Errorf("version %w", err)
-					}
-					config.Version = val
-					return nil
-				},
-			},
-		},
-		{
-			"license",
-			prompt{
-				"license",
-				defaultLicense,
-				func(val string) error {
-					if val == "" {
-						val = defaultLicense
-					}
-					config.License = val
-					return nil
-				},
-			},
-		},
-		{
-			"type",
-			prompt{
-				"type",
-				defaultType,
-				func(val string) error {
-					if val == "" {
-						val = defaultType
-					}
-					if err := validator.IsValidPackageType(types.PackageType(val)); err != nil {
-						return fmt.Errorf("type %w", err)
-					}
-					config.Type = types.PackageType(val)
-					return nil
-				},
-			},
-		},
-	}
-
-	for _, pf := range prompts {
+// promptForOptions asks for every option, offering its current value as default.
+func promptForOptions(ctx context.Context, wpmCli command.Cli, opts *initOptions) error {
+	for _, field := range optionFields(opts) {
 		for {
-			val, err := command.PromptForInput(ctx, wpmCli.In(), wpmCli.Out(), fmt.Sprintf("%s (%s): ", pf.Prompt.Msg, pf.Prompt.Default))
+			input, err := command.PromptForInput(ctx, wpmCli.In(), wpmCli.Out(), fmt.Sprintf("%s (%s): ", field.prompt, *field.value))
 			if err != nil {
 				return fmt.Errorf("failed to get prompt input: %w", err)
 			}
-
-			if err := pf.Prompt.Validate(val); err != nil {
-				_, _ = fmt.Fprintf(wpmCli.Err(), "%s\n", err)
+			value := cmp.Or(input, *field.value)
+			if err := field.validate(value); err != nil {
+				_, _ = fmt.Fprintf(wpmCli.Err(), "%s %s\n", field.name, err)
 				continue
 			}
+			*field.value = value
 			break
 		}
 	}
@@ -425,19 +360,18 @@ func findExistingProjectFiles(cwd string) (existingProjectFiles, error) {
 	}
 
 	for _, file := range files {
-		if file.IsDir() {
+		fullPath := filepath.Join(cwd, file.Name())
+		name := strings.ToLower(file.Name())
+		if !file.Type().IsRegular() && (name == "readme.txt" || name == "style.css") {
+			paths.skipped = append(paths.skipped, file.Name())
 			continue
 		}
-
-		lowerName := strings.ToLower(file.Name())
-		fullPath := filepath.Join(cwd, file.Name())
-
-		switch lowerName {
+		switch name {
 		case "readme.txt":
 			paths.readmeTxt = fullPath
 		case "readme.md":
-			paths.readmeMd = fullPath
-		case strings.ToLower(wpmjson.ConfigFile):
+			paths.readmeMd = fullPath // whatever it is, init must not write to it
+		case wpmjson.ConfigFile:
 			paths.wpmJson = fullPath
 		}
 	}
@@ -445,323 +379,290 @@ func findExistingProjectFiles(cwd string) (existingProjectFiles, error) {
 	return paths, nil
 }
 
-func findMainPluginFile(cwd string, files []os.DirEntry) (string, parser.PluginFileHeaders, error) {
+// findMainPluginFile returns the main file of the plugin in dir. WordPress lists
+// every PHP file with a "Plugin Name" header as a plugin of its own, so a package
+// may have several. The one named after the package is the main file by convention;
+// without it, the first in alphabetical order is as good a guess as any.
+func findMainPluginFile(dir, name string) (string, packageMeta, error) {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return "", packageMeta{}, fmt.Errorf("failed to read current directory for plugin files: %w", err)
+	}
+
+	var candidates []string
 	for _, file := range files {
-		if file.IsDir() || !strings.HasSuffix(strings.ToLower(file.Name()), ".php") {
+		ext := filepath.Ext(file.Name())
+		if !strings.EqualFold(ext, ".php") {
 			continue
 		}
+		at := len(candidates)
+		if strings.EqualFold(strings.TrimSuffix(file.Name(), ext), name) {
+			at = 0
+		}
+		candidates = slices.Insert(candidates, at, filepath.Join(dir, file.Name()))
+	}
 
-		filePath := filepath.Join(cwd, file.Name())
-		headers, err := parser.GetPluginHeaders(filePath)
-		if err != nil {
+	for _, path := range candidates {
+		h, err := parser.GetPluginHeaders(path)
+		if err != nil || h.Name == "" {
 			continue
 		}
-
-		if headers.Name != "" {
-			return filePath, headers, nil
-		}
+		return path, packageMeta{
+			version:     h.Version,
+			author:      h.Author,
+			description: h.Description,
+			license:     h.License,
+			homepage:    h.PluginURI,
+			requiresWP:  h.RequiresWP,
+			requiresPHP: h.RequiresPHP,
+			tags:        h.Tags,
+			plugins:     h.RequiresPlugins,
+		}, nil
 	}
-
-	return "", parser.PluginFileHeaders{}, errors.New("no main plugin file with valid plugin headers found")
+	return "", packageMeta{}, errors.New("failed to identify main plugin file: no PHP file with a Plugin Name header found")
 }
 
-func getMetaString(meta map[string]any, key, defaultValue string) string {
-	if val, ok := meta[key]; ok {
-		if strVal, ok := val.(string); ok && strVal != "" {
-			return strVal
-		}
+// readStylesheet reads the headers of the theme in dir.
+func readStylesheet(dir string) (packageMeta, error) {
+	h, err := parser.GetThemeHeaders(filepath.Join(dir, "style.css"))
+	if err != nil {
+		return packageMeta{}, fmt.Errorf("failed to read the theme headers in style.css: %w", err)
 	}
-	return defaultValue
+	return packageMeta{
+		themeName:   h.Name,
+		version:     h.Version,
+		author:      h.Author,
+		description: h.Description,
+		license:     h.License,
+		homepage:    h.ThemeURI,
+		requiresWP:  h.RequiresWP,
+		requiresPHP: h.RequiresPHP,
+		testedUpTo:  h.TestedUpTo,
+		tags:        h.Tags,
+		parent:      h.Template,
+	}, nil
 }
 
-func getMetaStringSlice(meta map[string]any, key string) []string {
-	if val, ok := meta[key]; ok {
-		if sliceVal, ok := val.([]string); ok {
-			return sliceVal
-		}
-	}
-	return []string{}
+// packageMeta is the metadata of a main file. themeName, testedUpTo and parent are
+// only set for themes: wpm reads what a plugin was tested up to from its readme,
+// and only a child theme has a parent. Only plugins require other plugins.
+type packageMeta struct {
+	themeName   string
+	version     string
+	author      string
+	description string
+	license     string
+	homepage    string
+	requiresWP  string
+	requiresPHP string
+	testedUpTo  string
+	tags        []string
+	plugins     []string
+	parent      string
 }
 
-func isMeaningfulText(s string) bool {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return false
-	}
-
-	// Check if all characters are symbols (no letters)
-	allSymbols := true
-	for _, r := range s {
-		if unicode.IsLetter(r) {
-			allSymbols = false
-			break
-		}
-	}
-	if allSymbols {
-		return false
-	}
-
-	// Find at least one word with 2 or more letters
-	words := findLetters.FindAllString(s, -1)
-	return len(words) > 0
-}
-
-func trimMeaningfully(s string, limit int) string {
-	if s == "" {
-		return s
-	}
-
-	if limit <= 0 {
-		return ""
-	}
-
-	// String must be at least 3 characters
-	if len(s) < 3 {
-		return ""
-	}
-
-	if len(s) <= limit {
-		return s
-	}
-
-	truncated := s[:limit]
-	lastDotIndex := strings.LastIndex(truncated, ".")
-	if lastDotIndex != -1 {
-		return truncated[:lastDotIndex+1]
-	}
-	return truncated
-}
-
-func buildWpmConfig(ctx context.Context, opts initOptions, pkgType string, mainFileHeaders any, readmeMeta map[string]any, resolve latestVersionResolver) *wpmjson.Config {
+// buildWpmConfig merges the options with the metadata of the main file and the
+// readme. Values that wpm.json does not allow are left out, except for options:
+// those must not be dropped silently.
+//
+// WordPress enforces the requirements of the main file, so they win. License, tags
+// and "Tested up to" come from the readme first. For the description the main file
+// of a theme wins and the readme of a plugin, which are the texts WordPress.org
+// shows.
+func buildWpmConfig(opts *initOptions, meta packageMeta, readme *parser.Readme) *wpmjson.Config {
 	cfg := wpmjson.New()
 	cfg.Name = opts.name
-	cfg.Type = types.PackageType(pkgType)
-	cfg.License = getMetaString(readmeMeta, "license", opts.license)
-	cfg.Description = getMetaString(readmeMeta, "meta_description", "")
+	cfg.Type = types.PackageType(opts.packageType)
+	cfg.License = cmp.Or(opts.license, firstValid(validator.IsValidLicense, readme.License, meta.license))
+	cfg.Author = firstValid(validator.IsValidAuthor, meta.author)
+	cfg.Homepage = firstValid(validator.IsValidHomepage, meta.homepage)
 
-	tags := getMetaStringSlice(readmeMeta, "tags")
-	if len(tags) > 0 {
-		cfg.Tags = tags
+	if cfg.Type == types.TypeTheme {
+		cfg.Description = pickDescription(meta.description, readme.ShortDescription)
+	} else {
+		cfg.Description = pickDescription(readme.ShortDescription, meta.description)
 	}
 
-	dependencies := &types.Dependencies{}
-	wpRequires := getMetaString(readmeMeta, "requires", "")
-	phpRequires := getMetaString(readmeMeta, "requires_php", "")
-	testedUpTo := getMetaString(readmeMeta, "tested", "")
-
-	switch h := mainFileHeaders.(type) {
-	case parser.ThemeFileHeaders:
-		applyThemeHeaders(cfg, h, tags, &wpRequires, &phpRequires)
-	case parser.PluginFileHeaders:
-		applyPluginHeaders(ctx, cfg, h, tags, dependencies, &wpRequires, &phpRequires, resolve)
+	if cfg.Tags = sanitizeTags(readme.Tags); len(cfg.Tags) == 0 {
+		cfg.Tags = sanitizeTags(meta.tags)
 	}
 
-	cfg.Tags = sanitizeStringList(cfg.Tags, 5, 2, 64)
-	if len(cfg.Description) > 512 {
-		cfg.Description = trimMeaningfully(cfg.Description, 512)
-	}
-
-	requires := buildRequires(wpRequires, phpRequires, testedUpTo)
-	if len(*dependencies) > 0 {
-		cfg.Dependencies = dependencies
-	}
-	if requires.PHP != "" || requires.WP != "" {
-		cfg.Requires = requires
-	}
-
-	dropInvalidMetadata(cfg)
-	removeCyclicDependency(cfg)
+	cfg.Requires = buildRequires(
+		cmp.Or(meta.requiresWP, readme.Requires),
+		cmp.Or(meta.requiresPHP, readme.RequiresPHP),
+		cmp.Or(readme.Tested, meta.testedUpTo),
+	)
 	return cfg
 }
 
-// removeCyclicDependency drops a dependency that points back to the package
-// itself.
-func removeCyclicDependency(cfg *wpmjson.Config) {
-	if cfg.Dependencies == nil {
-		return
-	}
-	delete(*cfg.Dependencies, cfg.Name)
-	if len(*cfg.Dependencies) == 0 {
-		cfg.Dependencies = nil
-	}
-}
-
-// dropInvalidMetadata clears optional fields that fail their own validator,
-// keeping init's best-effort extraction from emitting an invalid wpm.json.
-func dropInvalidMetadata(cfg *wpmjson.Config) {
-	cfg.Tags = slices.DeleteFunc(cfg.Tags, func(tag string) bool {
-		return validator.IsSafeString(tag) != nil
-	})
-	if cfg.Description != "" && validator.IsValidDescription(cfg.Description) != nil {
-		cfg.Description = ""
-	}
-	if cfg.License != "" && validator.IsValidLicense(cfg.License) != nil {
-		cfg.License = ""
-	}
-	if cfg.Author != "" && validator.IsValidAuthor(cfg.Author) != nil {
-		cfg.Author = ""
-	}
-	if cfg.Requires == nil {
-		return
-	}
-	if cfg.Requires.WP != "" && validator.IsValidConstraint(cfg.Requires.WP) != nil {
-		cfg.Requires.WP = ""
-	}
-	if cfg.Requires.PHP != "" && validator.IsValidConstraint(cfg.Requires.PHP) != nil {
-		cfg.Requires.PHP = ""
-	}
-	if cfg.Requires.WP == "" && cfg.Requires.PHP == "" {
-		cfg.Requires = nil
-	}
-}
-
-// applyThemeHeaders fills config fields from a theme's style.css headers,
-// only overwriting empty values and only forwarding WP/PHP requires when
-// they weren't already set from readme.txt metadata.
-func applyThemeHeaders(cfg *wpmjson.Config, h parser.ThemeFileHeaders, tags []string, wpRequires, phpRequires *string) {
-	if cfg.License == "" {
-		cfg.License = h.License
-	}
-	if cfg.Description == "" || !isMeaningfulText(cfg.Description) {
-		cfg.Description = h.Description
-	}
-	if h.Author != "" {
-		cfg.Author = h.Author
-	}
-	if len(tags) == 0 && len(h.Tags) > 0 {
-		cfg.Tags = h.Tags
-	}
-	if h.ThemeURI != "" {
-		if err := validator.IsValidHomepage(h.ThemeURI); err == nil {
-			cfg.Homepage = h.ThemeURI
+// firstValid returns the first value that passes validate, or "".
+func firstValid(validate func(string) error, values ...string) string {
+	for _, value := range values {
+		if validate(value) == nil {
+			return value
 		}
 	}
-	if *wpRequires == "" && h.RequiresWP != "" {
-		*wpRequires = h.RequiresWP
-	}
-	if *phpRequires == "" && h.RequiresPHP != "" {
-		*phpRequires = h.RequiresPHP
-	}
+	return ""
 }
 
-// applyPluginHeaders fills config fields from a plugin's main file headers
-// and, additionally, populates the dependencies map from "Requires Plugins".
-func applyPluginHeaders(
-	ctx context.Context,
-	cfg *wpmjson.Config,
-	h parser.PluginFileHeaders,
-	tags []string,
-	dependencies *types.Dependencies,
-	wpRequires, phpRequires *string,
-	resolve latestVersionResolver,
-) {
-	if cfg.License == "" {
-		cfg.License = h.License
-	}
-	if cfg.Description == "" || !isMeaningfulText(cfg.Description) {
-		cfg.Description = h.Description
-	}
-	if h.Author != "" {
-		cfg.Author = h.Author
-	}
-	if len(tags) == 0 && len(h.Tags) > 0 {
-		cfg.Tags = h.Tags
-	}
-	if h.PluginURI != "" {
-		if err := validator.IsValidHomepage(h.PluginURI); err == nil {
-			cfg.Homepage = h.PluginURI
+// pickDescription returns the first candidate that can serve as a description,
+// cut to the length wpm.json allows.
+func pickDescription(candidates ...string) string {
+	for _, candidate := range candidates {
+		candidate = trimDescription(candidate)
+		if isProse(candidate) && validator.IsValidDescription(candidate) == nil {
+			return candidate
 		}
 	}
-	if *wpRequires == "" && h.RequiresWP != "" {
-		*wpRequires = h.RequiresWP
-	}
-	if *phpRequires == "" && h.RequiresPHP != "" {
-		*phpRequires = h.RequiresPHP
-	}
-	resolveRequiredPlugins(ctx, h.RequiresPlugins, dependencies, resolve)
+	return ""
 }
 
-// newRegistryResolver builds a latestVersionResolver.
-func newRegistryResolver(wpmCli command.Cli) (latestVersionResolver, error) {
+// isProse reports whether s has more to say than a heading such as
+// "Description -----". That takes two words, or one in a script such as Japanese,
+// which does not separate words.
+func isProse(s string) bool {
+	words := 0
+	for word := range strings.FieldsSeq(s) {
+		letters := 0
+		for _, r := range word {
+			if unicode.IsLetter(r) {
+				if letters++; r > unicode.MaxASCII {
+					return true
+				}
+			}
+		}
+		if letters >= 2 {
+			words++
+		}
+	}
+	return words >= 2
+}
+
+// trimDescription shortens s to at most maxDescription bytes. It cuts after a
+// sentence if that keeps at least half of the text, and between words otherwise.
+func trimDescription(s string) string {
+	if len(s) <= maxDescription {
+		return s
+	}
+	const ellipsis = "…"
+
+	// Truncating may split a multi-byte character.
+	cut := strings.ToValidUTF8(s[:maxDescription], "")
+	if before, _, ok := strings.CutLast(cut, ". "); ok && len(before) >= maxDescription/2 {
+		return before + "."
+	}
+	cut = strings.ToValidUTF8(s[:maxDescription-len(ellipsis)], "")
+	if before, _, ok := strings.CutLast(cut, " "); ok && len(before) >= maxDescription/2 {
+		cut = before
+	}
+	return strings.TrimRight(cut, " ,;:.") + ellipsis
+}
+
+// resolveDependencies pins the packages that the main file of the package called
+// name depends on to their latest version in the registry: the plugins that a
+// plugin requires, and the parent of a child theme. Those the registry does not
+// have as a package of that type are left out. It returns nil if none remain.
+func resolveDependencies(ctx context.Context, wpmCli command.Cli, name string, meta packageMeta) (*types.Dependencies, error) {
+	kind, label, required := types.TypePlugin, "required plugin", meta.plugins
+	if meta.parent != "" {
+		kind, label, required = types.TypeTheme, "parent theme", []string{meta.parent}
+	}
+	var slugs []string
+	for _, slug := range required {
+		if slug != name && validator.IsValidPackageName(slug) == nil && !slices.Contains(slugs, slug) {
+			slugs = append(slugs, slug)
+		}
+	}
+	if len(slugs) == 0 {
+		return nil, nil
+	}
+	if len(slugs) > validator.MaxDependencies { // each one is a request
+		warn(wpmCli, "wpm.json allows %d dependencies, ignoring these %ss: %s",
+			validator.MaxDependencies, label, strings.Join(slugs[validator.MaxDependencies:], ", "))
+		slugs = slugs[:validator.MaxDependencies]
+	}
+
 	client, err := wpmCli.RegistryClient()
 	if err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context, name string) (string, bool) {
-		pkg, err := client.GetPackageManifest(ctx, name, "latest")
+	dependencies := types.Dependencies{}
+	for _, slug := range slugs {
+		latest, err := latestVersion(ctx, client, slug, kind)
 		if err != nil {
-			return "", false
+			warn(wpmCli, "%s %s is left out of wpm.json, looking it up failed: %v", label, slug, err)
+		} else if latest != "" {
+			dependencies[slug] = latest
 		}
-		return pkg.Version, true
-	}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err // the lookups were interrupted
+	}
+	if len(dependencies) == 0 {
+		return nil, nil
+	}
+	return &dependencies, nil
 }
 
-// resolveRequiredPlugins pins each "Requires Plugins" slug to its latest
-// published version from the registry.
-func resolveRequiredPlugins(ctx context.Context, plugins []string, dependencies *types.Dependencies, resolve latestVersionResolver) {
-	for _, reqPlugin := range plugins {
-		if len(*dependencies) >= validator.MaxDependencies {
+// latestVersion returns the latest version of the package called name if the
+// registry has it as a package of the given type, and "" if it does not. A plugin
+// and a theme can have the same name on WordPress.org.
+func latestVersion(ctx context.Context, client registry.Client, name string, kind types.PackageType) (string, error) {
+	pkg, err := client.GetPackageManifest(ctx, name, "latest")
+	httpErr, _ := errors.AsType[*api.HTTPError](err)
+	switch {
+	case err == nil && pkg.Type == kind && validator.IsValidVersion(pkg.Version) == nil:
+		return pkg.Version, nil
+	case err == nil, ctx.Err() != nil, httpErr != nil && httpErr.StatusCode == http.StatusNotFound:
+		return "", nil
+	}
+	return "", err
+}
+
+// sanitizeTags drops invalid tags and case-insensitive duplicates, keeps the first
+// five and sorts them.
+func sanitizeTags(tags []string) []string {
+	var valid []string
+	for _, tag := range tags {
+		if len(valid) == 5 {
 			break
 		}
-
-		reqPlugin = strings.ToLower(strings.TrimSpace(reqPlugin))
-		if err := validator.IsValidPackageName(reqPlugin); err != nil {
-			continue
-		}
-		latest, ok := resolve(ctx, reqPlugin)
-		if !ok {
-			continue
-		}
-		if err := validator.IsValidVersion(latest); err != nil {
-			continue
-		}
-		(*dependencies)[reqPlugin] = latest
-	}
-}
-
-// sanitizeStringList trims the list to maxItems, drops entries outside
-// [minLen, maxLen], sorts, and compacts duplicates.
-func sanitizeStringList(items []string, maxItems, minLen, maxLen int) []string {
-	if len(items) > maxItems {
-		items = items[:maxItems]
-	}
-	if len(items) == 0 {
-		return items
-	}
-	valid := []string{}
-	for _, it := range items {
-		if len(it) >= minLen && len(it) <= maxLen {
-			valid = append(valid, it)
+		isDuplicate := slices.ContainsFunc(valid, func(v string) bool { return strings.EqualFold(v, tag) })
+		if !isDuplicate && validator.ValidateTags([]string{tag}) == nil {
+			valid = append(valid, tag)
 		}
 	}
 	slices.Sort(valid)
-	return slices.Compact(valid)
+	return valid
 }
 
-// buildRequires constructs the runtime requires from the WP/PHP versions in the
-// project headers.
+// buildRequires turns bare versions into constraints. The version the package was
+// tested up to is the upper bound of the WordPress range. It returns nil if there
+// is nothing to require.
 func buildRequires(wpRequires, phpRequires, testedUpTo string) *types.Requires {
-	requires := &types.Requires{}
-	if _, err := semver.NewConstraint(wpRequires); err == nil {
+	var requires types.Requires
+	if minWP, err := semver.NewVersion(wpRequires); err == nil {
 		requires.WP = ">=" + wpRequires
-
-		minimum, minErr := semver.NewVersion(wpRequires)
-		tested, testedErr := semver.NewVersion(testedUpTo)
-		if minErr == nil && testedErr == nil && tested.GreaterThan(minimum) {
-			requires.WP += " <=" + testedUpTo
+		// An upper bound that was never updated would make the range empty.
+		if maxWP, err := semver.NewVersion(testedUpTo); err == nil && maxWP.GreaterThan(minWP) {
+			// A package tested with 7.1.5 also runs on 7.1.6.
+			requires.WP += fmt.Sprintf(" <=%d.%d", maxWP.Major(), maxWP.Minor())
 		}
 	}
-	if phpRequires != "" {
-		if _, err := semver.NewConstraint(phpRequires); err == nil {
-			requires.PHP = ">=" + phpRequires
-		}
+	if _, err := semver.NewVersion(phpRequires); err == nil {
+		requires.PHP = ">=" + phpRequires
 	}
-	return requires
+	if requires == (types.Requires{}) {
+		return nil
+	}
+	return &requires
 }
 
+// detectPackageType tells themes from plugins. Many plugins have a style.css, but
+// not one that names a theme.
 func detectPackageType(cwd string) string {
-	if _, err := os.Stat(filepath.Join(cwd, "style.css")); err == nil {
-		return "theme"
+	if meta, _ := readStylesheet(cwd); meta.themeName != "" {
+		return string(types.TypeTheme)
 	}
-	return "plugin"
+	return string(types.TypePlugin)
 }
