@@ -1,19 +1,31 @@
 package parser
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
-const (
-	phpFileExtension = ".php"
-	cssFileExtension = ".css"
-	maxHeaderBytes   = 8 * 1024
-)
+// maxHeaderBytes is the part of a file WordPress searches for headers.
+const maxHeaderBytes = 8 * 1024
 
+// phpSpace holds the characters that trim() removes in PHP.
+const phpSpace = " \t\n\r\x00\v"
+
+// PluginFileHeaders holds the headers of a plugin's main file.
+//
+// The fields are plain text from an untrusted source: markup is removed, but the
+// text can still contain "<" or "&" and has to be escaped when it is placed into
+// HTML. Required versions are bare version numbers. A value that cannot be used is
+// left empty.
+//
+// "Tested up to" is not among the fields: wpm reads it from a plugin's readme.
 type PluginFileHeaders struct {
 	Name            string
 	Author          string
@@ -27,19 +39,8 @@ type PluginFileHeaders struct {
 	Tags            []string
 }
 
-var pluginFileHeaders = map[string]string{
-	"Name":            "Plugin Name",
-	"Author":          "Author",
-	"Description":     "Description",
-	"License":         "License",
-	"PluginURI":       "Plugin URI",
-	"Version":         "Version",
-	"RequiresPHP":     "Requires PHP",
-	"RequiresWP":      "Requires at least",
-	"RequiresPlugins": "Requires Plugins",
-	"Tags":            "Tags",
-}
-
+// ThemeFileHeaders holds the headers of a theme's style.css. As in
+// PluginFileHeaders, the fields are untrusted plain text.
 type ThemeFileHeaders struct {
 	Name        string
 	Author      string
@@ -49,138 +50,236 @@ type ThemeFileHeaders struct {
 	Version     string
 	RequiresWP  string
 	RequiresPHP string
+	TestedUpTo  string
 	Tags        []string
+
+	// Template is the slug of the parent theme. Only child themes have one.
+	Template string
 }
 
-var themeFileHeaders = map[string]string{
-	"Name":        "Theme Name",
-	"Author":      "Author",
-	"Description": "Description",
-	"License":     "License",
-	"ThemeURI":    "Theme URI",
-	"Version":     "Version",
-	"RequiresWP":  "Requires at least",
-	"RequiresPHP": "Requires PHP",
-	"Tags":        "Tags",
+// fileHeaders lists the names of the headers that are read, in lower case.
+var fileHeaders = []string{
+	"plugin name",
+	"theme name",
+	"plugin uri",
+	"theme uri",
+	"version",
+	"description",
+	"author",
+	"license",
+	"tags",
+	"requires at least",
+	"requires php",
+	"requires plugins",
+	"tested up to",
+	"template",
 }
 
-var headerCleanupRe = regexp.MustCompile(`\s*(?:\*\/|\?>).*`)
-
-// platformVersionRe captures the version at the start of a header value.
-// Text after it is ignored, so "6.0 or higher" gives 6.0.
-var platformVersionRe = regexp.MustCompile(`(?i)^\s*(?:>=\s*)?(?:(?:wordpress|wp|php)\s*)?v?\s*(\d+(?:\.\d+){0,2})`)
-
-// parsePlatformVersion returns the version in a WordPress or PHP version header,
-// or an empty string when there is none.
-func parsePlatformVersion(value string) string {
-	match := platformVersionRe.FindStringSubmatch(value)
-	if match == nil {
-		return ""
+// GetPluginHeaders reads the headers of a plugin file. The name is empty if the
+// file is not a main plugin file for WordPress.
+func GetPluginHeaders(filePath string) (PluginFileHeaders, error) {
+	data, err := readFileHead(filePath)
+	if err != nil {
+		return PluginFileHeaders{}, err
 	}
-	return match[1]
+	return ParsePluginHeaders(data), nil
 }
 
-// getRawFileHeaders reads the first part of a file and extracts raw header values.
-// Returns nil map if filePath has wrong extension or does not exist.
-func getRawFileHeaders(filePath, expectedExtension string, headerSpecs map[string]string) map[string]string {
-	if len(filePath) < len(expectedExtension)+1 || filePath[len(filePath)-len(expectedExtension):] != expectedExtension {
-		return nil
+// GetThemeHeaders reads the headers of a theme's style.css.
+func GetThemeHeaders(filePath string) (ThemeFileHeaders, error) {
+	data, err := readFileHead(filePath)
+	if err != nil {
+		return ThemeFileHeaders{}, err
 	}
+	return ParseThemeHeaders(data), nil
+}
 
-	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		return nil
+// ParsePluginHeaders extracts plugin headers from the beginning of a PHP file.
+func ParsePluginHeaders(data []byte) PluginFileHeaders {
+	h := scanFileHeaders(data)
+	return PluginFileHeaders{
+		Name:            plainText(h["plugin name"]),
+		Author:          parseAuthor(h["author"]),
+		Description:     plainText(h["description"]),
+		License:         licenseName(h["license"]),
+		PluginURI:       parseURI(h["plugin uri"]),
+		Version:         cleanSpace(h["version"]),
+		RequiresPHP:     parsePlatformVersion(phpVersionRe, h["requires php"]),
+		RequiresWP:      parsePlatformVersion(wpVersionRe, h["requires at least"]),
+		RequiresPlugins: parsePluginSlugs(h["requires plugins"]),
+		Tags:            parseList(h["tags"]),
+	}
+}
+
+// ParseThemeHeaders extracts theme headers from the beginning of a style.css.
+func ParseThemeHeaders(data []byte) ThemeFileHeaders {
+	h := scanFileHeaders(data)
+	return ThemeFileHeaders{
+		Name:        plainText(h["theme name"]),
+		Author:      parseAuthor(h["author"]),
+		Description: plainText(h["description"]),
+		License:     licenseName(h["license"]),
+		ThemeURI:    parseURI(h["theme uri"]),
+		Version:     cleanSpace(h["version"]),
+		RequiresWP:  parsePlatformVersion(wpVersionRe, h["requires at least"]),
+		RequiresPHP: parsePlatformVersion(phpVersionRe, h["requires php"]),
+		TestedUpTo:  parsePlatformVersion(wpVersionRe, h["tested up to"]),
+		Tags:        parseList(h["tags"]),
+		Template:    parseSlug(h["template"]),
+	}
+}
+
+// readFileHead reads the part of a file that can hold headers. Anything but a
+// regular file is refused: opening a named pipe blocks, and a symbolic link,
+// which "wpm publish" does not accept either, may point out of the package.
+func readFileHead(filePath string) ([]byte, error) {
+	info, err := os.Lstat(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read file headers: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("failed to read file headers: %s is not a regular file", filePath)
 	}
 
 	file, err := os.Open(filePath) //nolint:gosec // filePath is supplied by the caller for header inspection
 	if err != nil {
-		// Mimic PHP's behavior of proceeding with empty data on most read failures.
-		return processHeaderData("", headerSpecs)
+		return nil, fmt.Errorf("failed to read file headers: %w", err)
 	}
 	defer func() { _ = file.Close() }()
 
-	buffer := make([]byte, maxHeaderBytes)
-	n, readErr := file.Read(buffer)
-	if readErr != nil && readErr != io.EOF {
-		// Process whatever was read, even on error.
-		return processHeaderData(string(buffer[:n]), headerSpecs)
+	buf := make([]byte, maxHeaderBytes)
+	n, err := io.ReadFull(file, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, fmt.Errorf("failed to read file headers: %w", err)
 	}
-
-	return processHeaderData(string(buffer[:n]), headerSpecs)
+	return buf[:n], nil
 }
 
-// processHeaderData extracts and cleans header values from a given string content.
-func processHeaderData(fileDataString string, headerSpecs map[string]string) map[string]string {
-	fileDataString = strings.ReplaceAll(fileDataString, "\r", "\n")
-	extractedValues := make(map[string]string)
-
-	for fieldName, headerTextInFile := range headerSpecs {
-		pattern := fmt.Sprintf(`(?im)^(?:[ \t]*<\?php)?[ \t/*#@]*%s:(.*)$`, regexp.QuoteMeta(headerTextInFile))
-
-		// Compile regex per iteration. For typical header counts, this is acceptable.
-		// If performance critical with many headers, consider pre-compiling or a single complex regex.
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error compiling regex for field %s (header: '%s'): %v. Pattern: %s\n", fieldName, headerTextInFile, err, pattern)
-			extractedValues[fieldName] = "" // Set to empty on regex compilation error
+// scanFileHeaders returns the header values that get_file_data() in WordPress
+// reads. It matches
+//
+//	/^(?:[ \t]*<\?(?:php)?)?[ \t\/*#@]*Header Name:(.*)$/mi
+//
+// against the first 8 KiB. The first line with a header decides, even if its value
+// is empty, and the value ends with its line or with the comment. Bytes that are
+// not valid UTF-8 are decoded; apart from that, the values are WordPress's.
+//
+// ParsePluginHeaders and ParseThemeHeaders then clean them up:
+//   - all: whitespace is collapsed, invisible characters are dropped
+//   - names, description, author, tags: Markdown and HTML become plain text
+//   - author: e-mail and web addresses in angle brackets are dropped
+//   - license: cut at a URL
+//   - URIs: a missing "https://" is added, anything but a web address is dropped
+//   - requirements: reduced to the version number
+//   - required plugins and template: only slugs are kept, in lowercase
+func scanFileHeaders(data []byte) map[string]string {
+	values := map[string]string{}
+	rest := strings.ReplaceAll(string(data[:min(len(data), maxHeaderBytes)]), "\r", "\n")
+	for {
+		key, after, found := strings.Cut(rest, ":")
+		if !found {
+			return values
+		}
+		if _, line, ok := strings.CutLast(key, "\n"); ok {
+			key = line
+		}
+		name := headerName(key)
+		var value string
+		value, rest, _ = strings.Cut(after, "\n")
+		if _, seen := values[name]; seen || name == "" {
 			continue
 		}
-
-		matches := re.FindStringSubmatch(fileDataString)
-		var extractedVal string
-		if len(matches) > 1 && matches[1] != "" {
-			extractedVal = matches[1]
-			extractedVal = headerCleanupRe.ReplaceAllString(extractedVal, "")
-			extractedVal = strings.TrimSpace(extractedVal)
-		} else {
-			extractedVal = ""
+		if value == "0" {
+			value = "" // PHP takes "0" for an empty value
 		}
-		extractedValues[fieldName] = extractedVal
+		value, _, _ = strings.Cut(value, "*/")
+		value, _, _ = strings.Cut(value, "?>")
+		value = strings.Trim(value, phpSpace)
+		if !utf8.ValidString(value) {
+			value = repairUTF8(value)
+		}
+		values[name] = value
 	}
-
-	return extractedValues
 }
 
-// GetPluginHeaders retrieves headers for a WordPress plugin file.
-func GetPluginHeaders(filePath string) (PluginFileHeaders, error) {
-	rawHeaders := getRawFileHeaders(filePath, phpFileExtension, pluginFileHeaders)
-	if rawHeaders == nil {
-		return PluginFileHeaders{}, nil
+// headerName returns the entry of fileHeaders that s, the part of a line before
+// the colon, consists of apart from comment characters, or "" if there is none.
+func headerName(s string) string {
+	s = strings.TrimLeft(s, " \t")
+	if after, ok := strings.CutPrefix(s, "<?"); ok {
+		s = after
+		if len(s) >= 3 && strings.EqualFold(s[:3], "php") {
+			s = s[3:]
+		}
 	}
-
-	headers := PluginFileHeaders{
-		Name:            rawHeaders["Name"],
-		Author:          rawHeaders["Author"],
-		Description:     rawHeaders["Description"],
-		License:         rawHeaders["License"],
-		PluginURI:       rawHeaders["PluginURI"],
-		Version:         rawHeaders["Version"],
-		RequiresWP:      parsePlatformVersion(rawHeaders["RequiresWP"]),
-		RequiresPHP:     parsePlatformVersion(rawHeaders["RequiresPHP"]),
-		Tags:            parseCommaSeparatedList(rawHeaders["Tags"]),
-		RequiresPlugins: parseCommaSeparatedList(rawHeaders["RequiresPlugins"]),
+	s = strings.TrimLeft(s, " \t/*#@")
+	for _, name := range fileHeaders {
+		// The pattern ignores the case of ASCII letters only. Other letters that
+		// EqualFold accepts for them are longer.
+		if len(s) == len(name) && strings.EqualFold(s, name) {
+			return name
+		}
 	}
-
-	return headers, nil
+	return ""
 }
 
-// GetThemeHeaders retrieves headers for a WordPress theme stylesheet.
-func GetThemeHeaders(filePath string) (ThemeFileHeaders, error) {
-	rawHeaders := getRawFileHeaders(filePath, cssFileExtension, themeFileHeaders)
-	if rawHeaders == nil {
-		return ThemeFileHeaders{}, nil
-	}
+// contactDetails matches the address in "Jane Doe <jane@example.com>".
+var contactDetails = regexp.MustCompile(`<[^<>\s]*(?:@|://)[^<>\s]*>`)
 
-	headers := ThemeFileHeaders{
-		Name:        rawHeaders["Name"],
-		Author:      rawHeaders["Author"],
-		Description: rawHeaders["Description"],
-		License:     rawHeaders["License"],
-		ThemeURI:    rawHeaders["ThemeURI"],
-		Version:     rawHeaders["Version"],
-		RequiresWP:  parsePlatformVersion(rawHeaders["RequiresWP"]),
-		RequiresPHP: parsePlatformVersion(rawHeaders["RequiresPHP"]),
-		Tags:        parseCommaSeparatedList(rawHeaders["Tags"]),
-	}
+// parseAuthor removes contact details unless there is nothing else.
+func parseAuthor(value string) string {
+	return cmp.Or(plainText(contactDetails.ReplaceAllString(value, "")), plainText(value))
+}
 
-	return headers, nil
+// parseURI returns a web address in its complete form, or "" if value is not
+// one. Authors often leave out the scheme.
+func parseURI(value string) string {
+	value = cleanSpace(value)
+	if strings.ContainsAny(value, " \u200c\u200d") {
+		return ""
+	}
+	if !strings.Contains(value, "://") {
+		value = "https://" + value
+	}
+	u, err := url.Parse(value)
+	if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.User != nil {
+		return ""
+	}
+	if domain, tld, _ := strings.CutLast(u.Hostname(), "."); domain == "" || len(tld) < 2 {
+		return ""
+	}
+	return value
+}
+
+// parsePluginSlugs returns the items of a "Requires Plugins" value that are
+// WordPress.org slugs. Everything else is dropped, as WordPress does.
+func parsePluginSlugs(value string) []string {
+	var slugs []string
+	for item := range strings.SplitSeq(value, ",") {
+		if slug := parseSlug(item); slug != "" {
+			slugs = append(slugs, slug)
+		}
+	}
+	return slugs
+}
+
+// parseSlug returns value in lowercase if it is a WordPress.org slug, lowercase
+// alphanumeric words joined by single hyphens, and "" otherwise. Authors write
+// "WooCommerce", which can only mean woocommerce.
+func parseSlug(value string) string {
+	slug := strings.ToLower(strings.Trim(value, phpSpace))
+	for word := range strings.SplitSeq(slug, "-") {
+		if !isRuleOf(word, "abcdefghijklmnopqrstuvwxyz0123456789") {
+			return ""
+		}
+	}
+	return slug
+}
+
+// licenseName returns the name in a license value without the URL that authors
+// like to append to it, as in "GPLv2 (https://www.gnu.org/licenses/gpl-2.0)".
+func licenseName(value string) string {
+	name, _, _ := strings.Cut(plainText(value), "http://")
+	name, _, _ = strings.Cut(name, "https://")
+	return strings.TrimRight(name, " -–—:,;|<([")
 }
