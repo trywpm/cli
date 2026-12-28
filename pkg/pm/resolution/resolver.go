@@ -16,6 +16,7 @@ import (
 	"go.wpm.so/cli/pkg/pm/wpmjson/manifest"
 	"go.wpm.so/cli/pkg/pm/wpmjson/types"
 	"go.wpm.so/cli/pkg/pm/wpmlock"
+	pkgversion "go.wpm.so/cli/pkg/version"
 )
 
 type Node struct {
@@ -272,7 +273,7 @@ func (r *Resolver) resolveConflict(req dependencyRequest, existing Node) error {
 			return fmt.Errorf("version conflict for %s: root pins %s (non-semver), %s asks for %s", req.name, rootVersion, req.requestor, req.version)
 		}
 
-		if reqV.GreaterThan(rootV) {
+		if pkgversion.Compare(reqV, rootV) > 0 {
 			return &ResolutionError{
 				Header: fmt.Sprintf("Version downgrade detected for package %s:", req.name),
 				Detail: []string{
