@@ -39,14 +39,13 @@ akismet [plugin]
 - `current` is the version recorded in `wpm.lock`.
 - `latest` is what the registry returns for the `latest` tag.
 
-The label after `latest` tells you the severity of the bump, classified purely
-by semver:
+The label after `latest` tells you the severity of the bump:
 
 | Label              | Meaning                                             | Color in terminals |
 | :----------------- | :-------------------------------------------------- | :----------------- |
 | `(major update)`   | Major version changed; breaking changes are likely. | Red                |
 | `(minor update)`   | Minor version changed; new features, no breakage.   | Yellow             |
-| `(patch update)`   | Patch version changed; bug fixes only.              | Green              |
+| `(patch update)`   | Patch version or build number changed; bug fixes.   | Green              |
 | `(unknown update)` | Only the pre-release part changed.                  | Default            |
 
 When nothing is behind, `wpm outdated` prints `Already up-to-date!`.
@@ -58,8 +57,12 @@ When nothing is behind, `wpm outdated` prints `Already up-to-date!`.
   leave it out of the report.
 - "Latest" is whatever the registry returns for the `latest` dist tag. If the
   package maintainer has not tagged anything, the entry is silently skipped.
-- Pre-release versions sort below their release counterparts in semver, so
+- Versions are compared by semver, so a pre-release sorts below its release and
   `1.2.0-beta.1` will not flag as newer than `1.2.0`.
+- Semver ignores build metadata, the part after a `+`. wpm does not: of two
+  versions that are otherwise the same, the one with the higher build number is
+  newer. WordPress versions with four numbers are stored that way, so `4.6.5+2`,
+  which is `4.6.5.2` on WordPress.org, is newer than `4.6.5` and does flag.
 
 ### Troubleshooting
 

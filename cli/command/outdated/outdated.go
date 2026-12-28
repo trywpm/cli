@@ -20,6 +20,7 @@ import (
 	"go.wpm.so/cli/pkg/output"
 	"go.wpm.so/cli/pkg/pm/wpmjson"
 	"go.wpm.so/cli/pkg/pm/wpmlock"
+	pkgversion "go.wpm.so/cli/pkg/version"
 )
 
 func NewOutdatedCommand(wpmCli command.Cli) *cobra.Command {
@@ -158,7 +159,7 @@ func findOutdatedPackages(ctx context.Context, wpmCli command.Cli, checks []depC
 				return fmt.Errorf("invalid latest version %q for %s: %w", manifest.Version, check.name, err)
 			}
 
-			if latestVer.GreaterThan(currentVer) {
+			if pkgversion.Compare(latestVer, currentVer) > 0 {
 				info := outdatedInfo{
 					name:     check.name,
 					current:  check.version,
@@ -192,6 +193,10 @@ func getDiffType(current, latest *semver.Version) string {
 		return "minor"
 	}
 	if latest.Patch() > current.Patch() {
+		return "patch"
+	}
+	// Build metadata holds the fourth number of a WordPress version.
+	if latest.Prerelease() == current.Prerelease() && latest.Metadata() != current.Metadata() {
 		return "patch"
 	}
 
