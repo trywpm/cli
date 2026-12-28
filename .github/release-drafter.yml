@@ -28,39 +28,50 @@ template: |
 
 categories:
   - title: 'Core'
-    labels:
-      - 'core'
+    when:
+      labels:
+        - 'core'
   - title: 'Enhancements'
-    labels:
-      - 'enhancement'
+    when:
+      labels:
+        - 'enhancement'
   - title: 'Commands'
-    labels:
-      - 'command'
+    when:
+      labels:
+        - 'command'
   - title: 'Bug Fixes'
-    labels:
-      - 'bugfix'
+    when:
+      labels:
+        - 'bugfix'
   - title: 'Documentation'
-    labels:
-      - 'documentation'
+    when:
+      labels:
+        - 'documentation'
   - title: 'Infrastructure'
-    labels:
-      - 'infrastructure'
+    when:
+      labels:
+        - 'infrastructure'
   - title: 'Dependencies'
-    labels:
-      - 'dependencies'
+    when:
+      labels:
+        - 'dependencies'
     collapse-after: 5
+  - type: 'version-resolver'
+    semver-increment: 'major'
+    when:
+      labels:
+        - 'major'
+  - type: 'version-resolver'
+    semver-increment: 'minor'
+    when:
+      labels:
+        - 'minor'
+  - type: 'version-resolver'
+    semver-increment: 'patch'
+    when:
+      labels:
+        - 'patch'
 change-template: '- $CHANGE_TITLE ($CHANGE_REFERENCE)'
-version-resolver:
-  major:
-    labels:
-      - 'major'
-  minor:
-    labels:
-      - 'minor'
-  patch:
-    labels:
-      - 'patch'
-  default: patch
 exclude-contributors:
   - 'dependabot'
   - 'dependabot[bot]'
