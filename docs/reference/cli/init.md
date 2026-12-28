@@ -152,7 +152,16 @@ Constraints applied automatically:
   `WordPress 6.0`, `6.0+`, and `6.0 or higher` all become `>=6.0`. A value with
   other text before the number is ignored, and so is the version of the other
   product: `Requires at least: PHP 7.4` sets no WordPress requirement.
-- A leading `v` or `V` is removed from the `Version` header.
+- The `Version` header is read the way WordPress reads it and written as strict
+  SemVer:
+  - A leading `v` or `V` and leading zeros are removed, and a missing number is
+    `0`: `v1.2` becomes `1.2.0`.
+  - Semver has three numbers. Further ones become build metadata: `4.6.5.2`
+    becomes `4.6.5+2`, which wpm treats as newer than `4.6.5`.
+  - `alpha` or `a`, `beta` or `b`, and `rc` or `RC` mark a pre-release: `1.2b3`
+    becomes `1.2.0-beta.3`.
+  - Any other version is an error, for example `1.2-dev`, `1.2.3.4-rc` or
+    `1.2 beta`. Pass `--version` for those.
 
 Any value from a file that still fails validation (invalid characters or
 malformed values) is dropped so the generated `wpm.json` is always valid.
@@ -165,8 +174,8 @@ errors. Pass `--version` to recover.
 Both modes validate `name`, `version`, `type`, and `license` before writing
 `wpm.json`, except for a `type` left empty as described above. `--version` must
 be strict SemVer in both modes (`X.Y.Z`, no `v` prefix); the `Version` header of
-an existing project may also be a common WordPress form such as `1.2`, which
-becomes `1.2.0`. The full schema and its rules live in
+an existing project may also be a WordPress form such as `1.2` or `4.6.5.2`, as
+described above. The full schema and its rules live in
 [`wpm.json` reference](/fundamentals/wpm-json).
 
 ### Troubleshooting
