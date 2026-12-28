@@ -338,3 +338,34 @@ func TestNormalizeBaseURL(t *testing.T) {
 		}
 	}
 }
+
+// TestPlusInPathIsSentAsWritten checks that a plus sign in a path is sent
+// unescaped.
+func TestPlusInPathIsSentAsWritten(t *testing.T) {
+	var got []string
+	c := newClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.RequestURI)
+	}), Options{})
+
+	if err := c.Do(t.Context(), http.MethodGet, "/akismet/4.6.5+2", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Do(t.Context(), http.MethodPut, "/akismet/4.6.5+2.1", strings.NewReader("x"), nil); err != nil {
+		t.Fatal(err)
+	}
+	body, err := c.Stream(t.Context(), http.MethodGet, "/akismet/4.6.5+2.tar.zst", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = body.Close()
+
+	want := []string{"GET /akismet/4.6.5+2", "PUT /akismet/4.6.5+2.1", "GET /akismet/4.6.5+2.tar.zst"}
+	if len(got) != len(want) {
+		t.Fatalf("got requests %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("request %d: got %q, want %q", i, got[i], want[i])
+		}
+	}
+}
