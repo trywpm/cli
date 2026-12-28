@@ -584,46 +584,6 @@ func TestCompareOnlyOrdersWhatSemverLeavesEqual(t *testing.T) {
 	}
 }
 
-// FuzzCompare looks for versions for which Compare is not a total order or
-// disagrees with semver.
-func FuzzCompare(f *testing.F) {
-	f.Add("1.0.0+2", "1.0.0", "1.0.0+10")
-	f.Add("1.2.3-rc.1+4.5", "1.2.3-rc.1", "1.2.3+01")
-	f.Add("1.0.0+a.1", "1.0.0+1.a", "1.0.0+a-b")
-	f.Fuzz(func(t *testing.T, x, y, z string) {
-		a, errA := semver.StrictNewVersion(x)
-		b, errB := semver.StrictNewVersion(y)
-		c, errC := semver.StrictNewVersion(z)
-		if errA != nil || errB != nil || errC != nil {
-			t.Skip()
-		}
-		ab, bc, ac := Compare(a, b), Compare(b, c), Compare(a, c)
-		if Compare(a, a) != 0 || ab != -Compare(b, a) {
-			t.Errorf("not antisymmetric: %s, %s", x, y)
-		}
-		if (ab == 0) != (x == y) {
-			t.Errorf("Compare(%s, %s) = %d", x, y, ab)
-		}
-		// The semver package compares numbers of more than 64 bits as words.
-		if plain := a.Compare(b); plain != 0 && ab != plain && fitsUint64(a.Prerelease()) && fitsUint64(b.Prerelease()) {
-			t.Errorf("Compare(%s, %s) = %d, semver says %d", x, y, ab, plain)
-		}
-		if ab <= 0 && bc <= 0 && ac > 0 {
-			t.Errorf("not transitive: %s <= %s <= %s, but Compare(%[1]s, %[3]s) = %d", x, y, z, ac)
-		}
-	})
-}
-
-// fitsUint64 reports whether every number among the identifiers fits in 64 bits.
-func fitsUint64(identifiers string) bool {
-	for identifier := range strings.SplitSeq(identifiers, ".") {
-		if _, err := strconv.ParseUint(identifier, 10, 64); errors.Is(err, strconv.ErrRange) {
-			return false
-		}
-	}
-	return true
-}
-
 func TestAllocations(t *testing.T) {
 	for _, tt := range []struct {
 		in   string

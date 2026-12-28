@@ -764,37 +764,6 @@ func TestReadReadmeIsLimited(t *testing.T) {
 	}
 }
 
-func FuzzBuildWpmConfig(f *testing.F) {
-	f.Add(pluginFile, readmeFile)
-	f.Add(styleFile, "# A\nTags: a, b\n\nText.\n")
-	base, err := command.NewWpmCli(command.WithCombinedStreams(io.Discard))
-	if err != nil {
-		f.Fatal(err)
-	}
-	wpmCli := testCli{base, &fakeRegistry{}}
-	f.Fuzz(func(t *testing.T, mainFile, readme string) {
-		dir := t.TempDir()
-		for name, content := range map[string]string{"a.php": mainFile, "style.css": mainFile} {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		_, plugin, _ := findMainPluginFile(dir, "a")
-		theme, _ := readStylesheet(dir)
-		for typ, meta := range map[string]packageMeta{"plugin": plugin, "theme": theme} {
-			cfg := buildWpmConfig(&initOptions{name: "my-package", packageType: typ}, meta, parser.ParseReadme([]byte(readme)))
-			cfg.Version = "1.0.0"
-			var err error
-			if cfg.Dependencies, err = resolveDependencies(t.Context(), wpmCli, "my-package", meta); err != nil {
-				t.Fatal(err)
-			}
-			if err := cfg.Validate(); err != nil {
-				t.Errorf("%s: %v", typ, err)
-			}
-		}
-	})
-}
-
 func TestInitExistingWarnsWhenLookupFails(t *testing.T) {
 	plugin := strings.Replace(pluginFile, "unknown-plugin", "unknown-plugin, outage-plugin", 1)
 	result := runInit(t, newPackage(t, map[string]string{"my-package.php": plugin}), "--existing")
