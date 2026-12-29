@@ -224,9 +224,6 @@ func runExistingInit(ctx context.Context, wpmCli command.Cli, opts *initOptions)
 	}
 
 	wpmCfg := buildWpmConfig(opts, meta, readme)
-	if wpmCfg.Description != readme.ShortDescription {
-		readme.KeepIntro() // or this text would be in neither file
-	}
 	if wpmCfg.Version, err = resolveVersion(wpmCli, opts.version, meta.version); err != nil {
 		return err
 	}

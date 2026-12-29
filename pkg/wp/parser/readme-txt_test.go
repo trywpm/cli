@@ -264,16 +264,11 @@ func TestParseList(t *testing.T) {
 	}
 }
 
-func TestKeepIntro(t *testing.T) {
+func TestShortDescriptionIsNotInBody(t *testing.T) {
 	const input = "=== A ===\nTags: a\n\nThe text.\n\n== Description ==\nBody.\n"
 	r := ParseReadme([]byte(input))
-	if got := string(r.Markdown()); got != "## Description\n\nBody.\n" {
-		t.Errorf("the short description is repeated in the body: %q", got)
-	}
-	r.KeepIntro()
-	r.KeepIntro() // a second call adds nothing
-	if got := string(r.Markdown()); got != "## Description\n\nThe text.\n\nBody.\n" {
-		t.Errorf("KeepIntro did not put the short description into the body: %q", got)
+	if got := string(r.Markdown()); r.ShortDescription != "The text." || got != "## Description\n\nBody.\n" {
+		t.Errorf("got short description %q and body %q", r.ShortDescription, got)
 	}
 }
 
