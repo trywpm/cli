@@ -778,7 +778,7 @@ func TestInitExistingWarnsWhenLookupFails(t *testing.T) {
 	}
 }
 
-func TestInitExistingThemeKeepsReadmeIntro(t *testing.T) {
+func TestInitExistingThemeLeavesReadmeIntroOut(t *testing.T) {
 	const readme = "=== My Theme ===\nTags: blog\n\nIntro of the readme.\n\n== Description ==\nBody.\n"
 	dir := newPackage(t, map[string]string{"style.css": styleFile, "readme.txt": readme})
 	result := runInit(t, dir, "--existing")
@@ -789,8 +789,7 @@ func TestInitExistingThemeKeepsReadmeIntro(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// wpm.json has the stylesheet's description, so the intro must stay in readme.md.
-	if result.config["description"] != "From the stylesheet." || !strings.Contains(string(md), "Intro of the readme.") {
+	if result.config["description"] != "From the stylesheet." || strings.Contains(string(md), "Intro of the readme.") {
 		t.Errorf("description %q, readme.md:\n%s", result.config["description"], md)
 	}
 }

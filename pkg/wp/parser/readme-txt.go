@@ -28,9 +28,6 @@ type Readme struct {
 
 	hasHeaders bool
 
-	// intro is the text that is only in ShortDescription, not in the body.
-	intro []string
-
 	// description is the value of a "Description" header, copied from the main
 	// plugin file. It only stands in for a missing short description.
 	description string
@@ -317,24 +314,10 @@ func (r *Readme) placeIntro(intro []string) {
 		r.Sections = slices.Insert(r.Sections, 0, description)
 		return
 	}
-	r.intro = intro
 	if !complete {
-		r.KeepIntro()
+		s := &r.Sections[at]
+		s.lines = slices.Concat(intro, []string{""}, s.lines)
 	}
-}
-
-// KeepIntro puts the short description into the body. It is for callers that do
-// not publish ShortDescription, so that its text is not lost.
-func (r *Readme) KeepIntro() {
-	at := slices.IndexFunc(r.Sections, func(s Section) bool {
-		return s.Kind == SectionDescription && len(s.lines) > 0
-	})
-	if len(r.intro) == 0 || at < 0 {
-		return
-	}
-	s := &r.Sections[at]
-	s.lines = slices.Concat(r.intro, []string{""}, s.lines)
-	r.intro = nil
 }
 
 // proseText joins the lines of a paragraph. It returns "" for one that cannot
